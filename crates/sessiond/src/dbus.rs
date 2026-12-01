@@ -117,6 +117,13 @@ impl Manager {
         })
         .await
     }
+    async fn get_owner_uid_by_pid(&self, pid: u32, start_time: u64) -> Result<u32> {
+        let permit = self.permit.clone();
+        self.execute(permit, None, move |core| {
+            core.owner_uid_by_pid(pid, start_time)
+        })
+        .await
+    }
     #[zbus(out_args("pid", "start_time"))]
     async fn get_session_master_pid(&self, sid: String) -> Result<(u32, u64)> {
         let permit = self.permit.clone();
@@ -263,8 +270,9 @@ pub async fn serve(
     session_bus: bool,
     scheduler: Scheduler,
     signals: tokio::sync::mpsc::Receiver<Signal>,
+    ready: Option<std::fs::File>,
 ) -> anyhow::Result<()> {
-    crate::dispatch::serve(session_bus, scheduler, signals).await
+    crate::dispatch::serve(session_bus, scheduler, signals, ready).await
 }
 
 pub(crate) async fn emit(connection: &Connection, signal: Signal) -> zbus::Result<()> {
@@ -364,6 +372,15 @@ pub(crate) async fn handle(
                     .get_session_by_pid(pid, start)
                     .await
                     .map(|row| (row,))
+            )
+        }
+        "GetOwnerUidByPid" => {
+            let (pid, start) = args!((u32, u64));
+            respond!(
+                manager
+                    .get_owner_uid_by_pid(pid, start)
+                    .await
+                    .map(|uid| (uid,))
             )
         }
         "GetSessionMasterPid" => {

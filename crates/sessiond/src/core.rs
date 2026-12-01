@@ -162,7 +162,7 @@ impl SessionCore {
             .as_ref()
             .and_then(inventory::enclosing_session))
     }
-    pub fn session_by_pid(&self, pid: u32, start_time: u64) -> Result<SessionInfo> {
+    fn process_for_lookup(pid: u32, start_time: u64) -> Result<ProcessHandle> {
         if pid == 0 || pid > i32::MAX as u32 {
             return Err(failure(ErrorCode::InvalidArgument, "invalid PID"));
         }
@@ -179,7 +179,9 @@ impl SessionCore {
                 "process start time changed",
             ));
         }
-        let found = self.session_for_process(pid)?;
+        Ok(process)
+    }
+    fn check_process_after_lookup(process: &ProcessHandle) -> Result<()> {
         if !process
             .identity_still_matches()
             .map_err(|e| Error::io("revalidate process lookup", e))?
@@ -189,6 +191,24 @@ impl SessionCore {
                 "process exited during lookup",
             ));
         }
+        Ok(())
+    }
+    pub fn owner_uid_by_pid(&self, pid: u32, start_time: u64) -> Result<u32> {
+        let process = Self::process_for_lookup(pid, start_time)?;
+        let owner = match self.domain()? {
+            Some(domain) => domain
+                .scope_of(pid)?
+                .as_ref()
+                .and_then(inventory::managed_owner),
+            None => None,
+        };
+        Self::check_process_after_lookup(&process)?;
+        owner.ok_or_else(|| failure(ErrorCode::NoSession, "process is outside managed scopes"))
+    }
+    pub fn session_by_pid(&self, pid: u32, start_time: u64) -> Result<SessionInfo> {
+        let process = Self::process_for_lookup(pid, start_time)?;
+        let found = self.session_for_process(pid)?;
+        Self::check_process_after_lookup(&process)?;
         let found =
             found.ok_or_else(|| failure(ErrorCode::NoSession, "process is outside a session"))?;
         self.get_session(&found.id).map_err(|e| {

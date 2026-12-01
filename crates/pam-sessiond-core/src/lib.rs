@@ -39,18 +39,28 @@ impl PamServiceModule for Core {
             Ok(options) => options,
             Err(error) => return failed(&pam, PamError::SERVICE_ERR, error),
         };
-        match pam.getenv("XDG_SEAT") {
-            Ok(Some(seat)) => match seat.to_str() {
-                Ok(seat) => {
-                    options
-                        .local
-                        .initial_attributes
-                        .insert("XDG_SEAT".into(), seat.into());
-                }
-                Err(e) => return failed(&pam, PamError::SESSION_ERR, e),
-            },
-            Ok(None) => {}
-            Err(e) => return failed(&pam, PamError::SESSION_ERR, e),
+        // Read only metadata supplied by the PAM entrypoint, never process env.
+        for key in [
+            "XDG_SESSION_TYPE",
+            "XDG_SESSION_CLASS",
+            "XDG_SESSION_DESKTOP",
+            "XDG_SEAT",
+            "XDG_VTNR",
+        ] {
+            match pam.getenv(key) {
+                Ok(Some(value)) => match value.to_str() {
+                    Ok(value) if !value.is_empty() => {
+                        options
+                            .local
+                            .initial_attributes
+                            .insert(key.into(), value.into());
+                    }
+                    Ok(_) => {}
+                    Err(error) => return failed(&pam, PamError::SESSION_ERR, error),
+                },
+                Ok(None) => {}
+                Err(error) => return failed(&pam, PamError::SESSION_ERR, error),
+            }
         }
         let user = match pam.get_user(None) {
             Ok(Some(user)) => match user.to_str() {

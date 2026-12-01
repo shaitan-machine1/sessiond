@@ -1,5 +1,7 @@
 use clap::{Parser, ValueEnum};
 use sessiond::{SessionCore, config::Config, locking::Singleton, scheduler::Scheduler};
+use std::fs::File;
+use std::os::fd::{FromRawFd, RawFd};
 use std::path::PathBuf;
 use std::sync::Arc;
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -15,6 +17,33 @@ struct Args {
     bus: BusChoice,
     #[arg(long, hide = true)]
     lookup_gid: Option<u32>,
+    /// Notify this inherited supervisor pipe once the daemon serves its bus API.
+    #[arg(long, conflicts_with = "lookup_gid")]
+    ready_fd: Option<RawFd>,
+}
+fn take_ready_pipe(fd: RawFd) -> anyhow::Result<File> {
+    anyhow::ensure!(fd >= 3, "ready FD must be at least 3");
+    // SAFETY: the CLI supplies an inherited, exclusively owned descriptor.
+    // Check it before taking ownership and before opening any daemon FDs.
+    unsafe {
+        let mut stat: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd, &mut stat) < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        anyhow::ensure!(
+            stat.st_mode & libc::S_IFMT == libc::S_IFIFO
+                && flags & libc::O_ACCMODE == libc::O_WRONLY,
+            "ready FD must be a write-only pipe"
+        );
+        if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(File::from_raw_fd(fd))
+    }
 }
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
@@ -38,6 +67,7 @@ fn main() -> anyhow::Result<()> {
             return Err(std::io::Error::last_os_error().into());
         }
     }
+    let ready = args.ready_fd.map(take_ready_pipe).transpose()?;
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -68,6 +98,7 @@ fn main() -> anyhow::Result<()> {
             matches!(args.bus, BusChoice::Session),
             scheduler.clone(),
             receiver,
+            ready,
         )
         .await;
         // Keep the lifetime lock held until every admitted effect has completed.

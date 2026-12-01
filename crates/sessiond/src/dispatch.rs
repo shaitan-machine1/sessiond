@@ -8,12 +8,13 @@ use crate::{
     scheduler::Scheduler,
 };
 use futures_util::StreamExt;
-use std::time::Duration;
+use std::{fs::File, io::Write, time::Duration};
 use zbus::message::Type;
 pub async fn serve(
     session_bus: bool,
     scheduler: Scheduler,
     mut signals: tokio::sync::mpsc::Receiver<Signal>,
+    ready: Option<File>,
 ) -> anyhow::Result<()> {
     let builder = if session_bus {
         zbus::connection::Builder::session()?
@@ -46,6 +47,9 @@ pub async fn serve(
     let mut reap = tokio::time::interval(Duration::from_millis(50));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    if let Some(mut pipe) = ready {
+        pipe.write_all(b"\n")?;
+    }
     let emitter_connection = connection.clone();
     let emitter = tokio::spawn(async move {
         while let Some(signal) = signals.recv().await {

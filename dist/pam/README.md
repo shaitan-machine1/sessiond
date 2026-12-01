@@ -15,8 +15,10 @@ managed `session include sessiond-session` block before session `pam_env.so`.
 
 Core resolves the final PAM UID, locally self-opens and overwrites
 `XDG_SESSION_ID` with actual local identity, even when a stale value was supplied.
-It stores only supplied PAM `XDG_SEAT` locally as initial attributes, before
-readiness; it does not verify seat provenance or copy other environment fields.
+Before readiness, it records nonempty `XDG_SESSION_TYPE`, `XDG_SESSION_CLASS`,
+`XDG_SESSION_DESKTOP`, `XDG_SEAT`, and `XDG_VTNR` supplied in the PAM environment,
+subject to the normal session attribute bounds. The PAM entrypoint is responsible
+for their provenance. These values do not grant authority.
 Only the daemon may publish the protected `ready=1` initialization marker.
 It succeeds without sessiond, runtime or manager. Core errors are actual errors:
 `required` fails the overall stack, though later entries can still execute.

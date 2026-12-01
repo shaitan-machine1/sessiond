@@ -78,6 +78,19 @@ pub(crate) fn find(domain: &Domain, sid: &str) -> Result<Option<SessionIdentity>
     Ok(found)
 }
 
+pub(crate) fn managed_owner(scope: &ScopeId) -> Option<u32> {
+    if let Some(session) = enclosing_session(scope) {
+        return Some(session.uid);
+    }
+    let mut parts = scope.segments();
+    if parts.next()? != "sessiond" || parts.next()? != "user" {
+        return None;
+    }
+    let raw = parts.next()?;
+    let uid: u32 = raw.parse().ok()?;
+    (uid != u32::MAX && uid.to_string() == raw && parts.next()? == "service").then_some(uid)
+}
+
 pub(crate) fn enclosing_session(scope: &ScopeId) -> Option<SessionIdentity> {
     let mut parts = scope.segments();
     if parts.next()? != "sessiond" || parts.next()? != "user" {
@@ -177,6 +190,22 @@ mod tests {
             "sessiond/user/01000/session/x",
         ] {
             assert_eq!(enclosing_session(&ScopeId::parse(raw).unwrap()), None);
+        }
+    }
+    #[test]
+    fn managed_owner_is_containment_not_process_credentials() {
+        for (path, owner) in [
+            (
+                format!("sessiond/user/1000/session/{SID}/child"),
+                Some(1000),
+            ),
+            ("sessiond/user/1001/service".into(), Some(1001)),
+            ("sessiond/user/1002/service/child".into(), Some(1002)),
+            ("sessiond/user/1003/other".into(), None),
+            ("sessiond/user/01003/service".into(), None),
+            ("sessiond/user/1004/session/not-a-session".into(), None),
+        ] {
+            assert_eq!(managed_owner(&ScopeId::parse(&path).unwrap()), owner);
         }
     }
     #[test]

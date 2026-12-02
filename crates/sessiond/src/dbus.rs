@@ -101,10 +101,6 @@ impl Manager {
 }
 #[zbus::interface(name = "org.SGLogin.Sessiond1.Manager")]
 impl Manager {
-    async fn list_sessions(&self) -> Result<Vec<SessionInfo>> {
-        let permit = self.permit.clone();
-        self.execute(permit, None, |core| core.list_infos()).await
-    }
     async fn get_session(&self, sid: String) -> Result<SessionInfo> {
         let permit = self.permit.clone();
         self.execute(permit, None, move |core| core.get_session(&sid))
@@ -357,10 +353,6 @@ pub(crate) async fn handle(
             .await;
     }
     match member {
-        "ListSessions" => {
-            args!(());
-            respond!(manager.list_sessions().await.map(|rows| (rows,)))
-        }
         "GetSession" => {
             let (sid,) = args!((String,));
             respond!(manager.get_session(sid).await.map(|row| (row,)))

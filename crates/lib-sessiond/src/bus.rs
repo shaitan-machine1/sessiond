@@ -129,10 +129,6 @@ impl Client {
             .method_call(INTERFACE_NAME, method, args)
             .map_err(remote)
     }
-    pub fn list_sessions(&self) -> Result<Vec<SessionInfo>> {
-        let (rows,): (Vec<(String, u32, String)>,) = self.rpc("ListSessions", ())?;
-        Ok(rows.into_iter().map(info).collect())
-    }
     pub fn get_session(&self, sid: &str) -> Result<SessionInfo> {
         validate_session_id(sid)?;
         let (row,) = self.rpc("GetSession", (sid,))?;

@@ -194,7 +194,7 @@ pub unsafe extern "C" fn sessiond_current_process_start_time(
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sessiond_list_sessions(
-    value: *mut Client,
+    cgroup_root: *const c_char,
     result: *mut *mut CSessions,
     error: *mut *mut CError,
 ) -> u32 {
@@ -205,10 +205,14 @@ pub unsafe extern "C" fn sessiond_list_sessions(
             }
             *result = ptr::null_mut();
             let (items, length) = boxed_slice(
-                client(value)?
-                    .list_sessions()?
+                crate::inventory::Inventory::new(input(cgroup_root)?)
+                    .sessions()?
                     .into_iter()
-                    .map(session)
+                    .map(|record| CSession {
+                        sid: string(record.sid),
+                        uid: record.uid,
+                        runtime_dir: ptr::null_mut(),
+                    })
                     .collect(),
             );
             output(result, CSessions { items, length })

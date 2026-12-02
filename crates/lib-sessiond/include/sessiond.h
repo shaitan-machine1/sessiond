@@ -50,7 +50,8 @@ void sessiond_client_free(sessiond_client *);
 uint32_t sessiond_open_session(uint32_t uid, const char *root,
                               sessiond_session **result, sessiond_error **error);
 uint32_t sessiond_current_process_start_time(uint64_t *result, sessiond_error **error);
-uint32_t sessiond_list_sessions(sessiond_client *, sessiond_sessions **, sessiond_error **);
+/* Local read; pass /sys/fs/cgroup for the normal root. runtime_dir is NULL. */
+uint32_t sessiond_list_sessions(const char *cgroup_root, sessiond_sessions **, sessiond_error **);
 uint32_t sessiond_get_session(sessiond_client *, const char *sid, sessiond_session **, sessiond_error **);
 uint32_t sessiond_get_session_by_pid(sessiond_client *, uint32_t pid, uint64_t start_time, sessiond_session **, sessiond_error **);
 uint32_t sessiond_get_session_master_pid(sessiond_client *, const char *sid, uint32_t *pid, uint64_t *start_time, sessiond_error **);

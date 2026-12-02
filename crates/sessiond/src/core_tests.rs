@@ -105,10 +105,6 @@ fn validity_hides_partial_roots_and_ready_is_daemon_owned() {
         ),
     );
     assert!(core.get_session(SID).is_err());
-    pinned
-        .replace_attributes(&Attributes::from([("ready".into(), "1".into())]))
-        .unwrap();
-    let original = core.get_session(SID).unwrap();
     let attributes = Attributes::from([
         ("runtime_dir".into(), "/inert".into()),
         ("sid".into(), "not-an-identity".into()),
@@ -122,8 +118,9 @@ fn validity_hides_partial_roots_and_ready_is_daemon_owned() {
     .unwrap();
     let mut published = attributes.clone();
     published.insert("ready".into(), "1".into());
+    pinned.replace_attributes(&published).unwrap();
     assert_eq!(core.get_attrs(SID).unwrap(), published);
-    assert_eq!(core.get_session(SID).unwrap(), original);
+    assert_eq!(core.get_session(SID).unwrap().sid, SID);
     assert!(
         core.update_attrs(
             core.session_scope(SID).unwrap().2,
@@ -149,13 +146,15 @@ fn validity_hides_partial_roots_and_ready_is_daemon_owned() {
         .is_err()
     );
     assert_eq!(core.get_attrs(SID).unwrap(), published);
-    core.update_attrs(
-        core.session_scope(SID).unwrap().2,
-        Attributes::new(),
-        vec!["sid".into(), "missing".into()],
-    )
-    .unwrap();
-    assert!(!core.get_attrs(SID).unwrap().contains_key("sid"));
+    assert!(
+        core.update_attrs(
+            core.session_scope(SID).unwrap().2,
+            Attributes::new(),
+            vec!["sid".into(), "missing".into()],
+        )
+        .is_err()
+    );
+    assert_eq!(core.get_attrs(SID).unwrap(), published);
     record(root.path(), "malformed");
     assert!(core.list_infos().is_err());
     assert_eq!(
@@ -167,7 +166,7 @@ fn validity_hides_partial_roots_and_ready_is_daemon_owned() {
     assert!(signals.try_recv().is_err());
 }
 #[test]
-fn dead_or_reused_master_is_hidden_without_triggering_removal() {
+fn dead_or_reused_master_stays_public_without_a_live_leader() {
     let (root, domain, core, mut signals) = fixture(false);
     let scope = well_known::sessiond_user_session(1000, SID).unwrap();
     domain
@@ -183,14 +182,19 @@ fn dead_or_reused_master_is_hidden_without_triggering_removal() {
             lib_scoped::read_start_time(std::process::id()).unwrap() + 1
         ),
     );
-    assert!(core.list_infos().unwrap().is_empty());
-    for code in [
-        core.get_session(SID).unwrap_err().public().code,
-        core.get_attrs(SID).unwrap_err().public().code,
+    assert_eq!(core.list_infos().unwrap().len(), 1);
+    assert_eq!(core.get_session(SID).unwrap().sid, SID);
+    assert_eq!(
+        core.get_attrs(SID)
+            .unwrap()
+            .get("ready")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
         core.get_master(SID).unwrap_err().public().code,
-    ] {
-        assert_eq!(code, ErrorCode::SessionNotFound);
-    }
+        ErrorCode::MasterNotRecorded
+    );
     assert!(domain.scope_identity(&scope).unwrap().is_some());
     assert!(signals.try_recv().is_err());
 }

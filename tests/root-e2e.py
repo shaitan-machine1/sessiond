@@ -101,7 +101,7 @@ scope_timeout = "200ms"
         daemon = spawn([built / "host", "exec", root / "daemon-control", repo / "target/debug/sessiond", "--config", work / "sessiond.conf"], "daemon.log")
         def owns():
             assert daemon.poll() is None, "daemon failed"
-            result = subprocess.run(endpoint + ["ListSessions"], env=env, capture_output=True, timeout=2)
+            result = subprocess.run(["busctl", "--address=" + env["DBUS_SYSTEM_BUS_ADDRESS"], "--no-pager", "status", "org.SGLogin.Sessiond1"], env=env, capture_output=True, timeout=2)
             return result.returncode == 0
         wait_for(owns, "private daemon ownership")
 
@@ -134,6 +134,10 @@ scope_timeout = "200ms"
     def scope(sid):
         return root / "sessiond/user" / str(uid) / "session" / sid
 
+    def inventory():
+        out = subprocess.check_output([repo / "target/debug/examples/session-inventory", root], text=True)
+        return set(out.splitlines())
+
     def close(sid, process):
         call("CloseSession", "s", sid)
         assert not scope(sid).exists()  # tree completion, not shared cleanup
@@ -159,13 +163,14 @@ scope_timeout = "200ms"
         assert command(first, "ready")[0] == "ERROR" and first.poll() is None
         failedhost, hidden_sid = host(pam=True)
         start(launcher="/definitely/missing/sessiond-launcher")
-        assert call("ListSessions") == [[]]
+        assert sid not in inventory() and hidden_sid not in inventory()
         assert command(failedhost, "quit") == ["CLOSED", "0"]
         assert failedhost.wait(timeout=5) == 0
         wait_for(lambda: not scope(hidden_sid).exists(), "optional readiness failure followed by caller-resolved close")
         original = ready(first)
         assert ready(first) == original
-        assert command(first, "attrs") == original
+        assert command(first, "attrs")[:2] == ["ERROR", "1"]
+        assert sid in inventory()
         assert command(first, "self-close")[:2] == ["ERROR", "1"] and first.poll() is None
         assert command(first, "nested") == ["NESTED"]
         assert command(first, "lookup") == original
@@ -177,6 +182,12 @@ scope_timeout = "200ms"
         pamhost, sid = host(pam=True, runtime=str(work / "runtime" / str(uid)))
         attrs = call("GetSessionAttrs", "s", sid)[0]
         assert attrs.get("XDG_SEAT") == "supplied-unverified-seat", attrs
+        assert attrs.get("REMOTE_HOST") == "127.0.0.1", attrs
+        assert attrs.get("REMOTE_USER") == "caller", attrs
+        assert attrs.get("TTY") == "tty12", attrs
+        assert attrs.get("DISPLAY") == ":42", attrs
+        assert attrs.get("SERVICE") == "login", attrs
+        assert "XDG_SESSION_CLASS" not in attrs, attrs
         assert command(pamhost, "quit") == ["CLOSED", "0"]
         assert pamhost.wait(timeout=5) == 0
         wait_for(lambda: not scope(sid).exists(), "core schedules close, ready close is a no-op")
@@ -187,7 +198,7 @@ scope_timeout = "200ms"
         downhost.wait(timeout=5)
         assert scope(sid).exists()
         start()
-        assert scope(sid).exists() and call("ListSessions") == [[]]
+        assert scope(sid).exists() and sid in inventory()
         trigger, trigger_sid = host()
         ready(trigger)
         close(trigger_sid, trigger)

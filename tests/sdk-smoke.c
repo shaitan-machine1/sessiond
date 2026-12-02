@@ -27,9 +27,7 @@ int main(int argc, char **argv) {
     if (argc > 1) {
         ok(sessiond_client_new(argv[1], 2000, &client, &error), &error);
         ok(sessiond_subscribe(client, &error), &error);
-        ok(sessiond_list_sessions(client, &rows, &error), &error);
         if (argc > 2) {
-            assert(rows->length == 0); /* Partial fixture roots are private. */
             assert(sessiond_get_session(client, argv[2], &session, &error) == SESSIOND_SESSION_NOT_FOUND);
             assert(session == NULL); sessiond_error_free(error); error = NULL;
             uint32_t pid = 0; uint64_t master_start = 0;
@@ -41,8 +39,7 @@ int main(int argc, char **argv) {
             sessiond_attribute set[] = {{"ready", "1"}};
             assert(sessiond_update_session_attrs(client, argv[2], set, 1, NULL, 0, &error) == SESSIOND_INVALID_ARGUMENT);
             sessiond_error_free(error); error = NULL;
-        } else assert(rows->length == 0);
-        sessiond_sessions_free(rows);
+        }
         assert(sessiond_get_session_by_pid(client, (uint32_t)getpid(), start + 1, &session, &error) == SESSIOND_PROCESS_CHANGED);
         assert(session == NULL); sessiond_error_free(error); error = NULL;
         assert(sessiond_get_session_by_pid(client, (uint32_t)getpid(), start, &session, &error) == SESSIOND_NO_SESSION);

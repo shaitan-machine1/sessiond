@@ -4,6 +4,8 @@
 pub mod bus;
 #[cfg(feature = "c-api")]
 mod ffi;
+pub mod inventory;
+pub use lib_scoped::{ProcessHandle, ProcessIdentity};
 #[cfg(feature = "local-open")]
 mod local;
 #[cfg(feature = "local-open")]

@@ -1,7 +1,6 @@
 <!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
 <node name="/org/SGLogin/Sessiond1">
   <interface name="org.SGLogin.Sessiond1.Manager">
-    <method name="ListSessions"><arg name="sessions" type="a(sus)" direction="out"/></method>
     <method name="GetSession"><arg name="sid" type="s" direction="in"/><arg name="session" type="(sus)" direction="out"/></method>
     <method name="GetSessionByPid"><arg name="pid" type="u" direction="in"/><arg name="start_time" type="t" direction="in"/><arg name="session" type="(sus)" direction="out"/></method>
     <method name="GetOwnerUidByPid"><arg name="pid" type="u" direction="in"/><arg name="start_time" type="t" direction="in"/><arg name="uid" type="u" direction="out"/></method>

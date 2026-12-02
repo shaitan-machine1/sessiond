@@ -3,7 +3,10 @@ use crate::{config::Config, inventory, runtime, shutdown, startup};
 use lib_scoped::{
     Domain, ProcessHandle, ScopeHandle, ScopeId, ScopeIdentity, TargetId, TargetStatus, well_known,
 };
-use lib_sessiond::{Attributes, ErrorCode, SessionInfo};
+use lib_sessiond::{
+    Attributes, ErrorCode, SessionInfo,
+    inventory::{CREATED_ATTRIBUTE, Inventory, SessionRecord},
+};
 use std::io;
 use std::process::Child;
 use std::sync::{Arc, Mutex};
@@ -135,16 +138,16 @@ impl SessionCore {
             None => Ok(Vec::new()),
         }
     }
-    pub fn list_infos(&self) -> Result<Vec<SessionInfo>> {
-        let mut result = Vec::new();
-        for row in self.list_sessions()? {
-            match self.get_session(&row.id) {
-                Ok(info) => result.push(info),
-                Err(e) if e.public().code == ErrorCode::SessionNotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(result)
+    fn public_inventory(&self) -> Inventory {
+        Inventory::new(&self.config.cgroup_root)
+    }
+    #[cfg(test)]
+    fn list_infos(&self) -> Result<Vec<SessionInfo>> {
+        self.public_inventory()
+            .sessions()?
+            .into_iter()
+            .map(|row| self.info(&row.sid, row.uid))
+            .collect()
     }
     pub fn find_session(&self, sid: &str) -> Result<Option<inventory::SessionIdentity>> {
         inventory::validate_session_id(sid)?;
@@ -181,43 +184,19 @@ impl SessionCore {
         }
         Ok(process)
     }
-    fn check_process_after_lookup(process: &ProcessHandle) -> Result<()> {
-        if !process
-            .identity_still_matches()
-            .map_err(|e| Error::io("revalidate process lookup", e))?
-        {
-            return Err(failure(
-                ErrorCode::ProcessChanged,
-                "process exited during lookup",
-            ));
-        }
-        Ok(())
-    }
     pub fn owner_uid_by_pid(&self, pid: u32, start_time: u64) -> Result<u32> {
         let process = Self::process_for_lookup(pid, start_time)?;
-        let owner = match self.domain()? {
-            Some(domain) => domain
-                .scope_of(pid)?
-                .as_ref()
-                .and_then(inventory::managed_owner),
-            None => None,
-        };
-        Self::check_process_after_lookup(&process)?;
-        owner.ok_or_else(|| failure(ErrorCode::NoSession, "process is outside managed scopes"))
+        self.public_inventory()
+            .managed_owner_of(&process)?
+            .ok_or_else(|| failure(ErrorCode::NoSession, "process is outside managed scopes"))
     }
     pub fn session_by_pid(&self, pid: u32, start_time: u64) -> Result<SessionInfo> {
         let process = Self::process_for_lookup(pid, start_time)?;
-        let found = self.session_for_process(pid)?;
-        Self::check_process_after_lookup(&process)?;
-        let found =
-            found.ok_or_else(|| failure(ErrorCode::NoSession, "process is outside a session"))?;
-        self.get_session(&found.id).map_err(|e| {
-            if e.public().code == ErrorCode::SessionNotFound {
-                failure(ErrorCode::NoSession, "membership is not a valid session")
-            } else {
-                e
-            }
-        })
+        let record = self
+            .public_inventory()
+            .session_of(&process)?
+            .ok_or_else(|| failure(ErrorCode::NoSession, "process is outside a public session"))?;
+        self.info(&record.sid, record.uid)
     }
     /// Private caller resolution deliberately includes unready/hidden scopes.
     pub fn caller_scope(&self, caller: &crate::auth::Caller) -> Result<(SessionInfo, ScopeHandle)> {
@@ -235,32 +214,13 @@ impl SessionCore {
         }
         Ok((self.info(&row.id, row.uid)?, pinned))
     }
-    fn public_snapshot(
-        &self,
-        sid: &str,
-    ) -> Result<(inventory::SessionIdentity, Attributes, (u32, u64))> {
-        let (domain, row, pinned) = self.session_scope(sid)?;
-        let attrs = pinned.get_attributes().map_err(session_lookup_error)?;
-        let absent = || failure(ErrorCode::SessionNotFound, "session is not publicly valid");
-        let identity = domain
-            .read_target_identity(pinned.id(), &master())
-            .map_err(session_lookup_error)?
-            .ok_or_else(absent)?;
-        if attrs.get("ready").map(String::as_str) != Some("1")
-            || !matches!(domain.target_status(pinned.id(), &master()).map_err(session_lookup_error)?, TargetStatus::Running(p) if p == identity)
-            || domain.scope_identity(pinned.id())? != Some(pinned.identity())
-            || domain
-                .read_target_identity(pinned.id(), &master())
-                .map_err(session_lookup_error)?
-                != Some(identity)
-        {
-            return Err(absent());
-        }
-        Ok((row, attrs, (identity.pid, identity.start_time)))
+    fn public_snapshot(&self, sid: &str) -> Result<SessionRecord> {
+        self.public_inventory()
+            .session(sid)?
+            .ok_or_else(|| failure(ErrorCode::SessionNotFound, "session is not publicly valid"))
     }
     pub fn get_session(&self, sid: &str) -> Result<SessionInfo> {
-        let (row, _, _) = self.public_snapshot(sid)?;
-        self.info(sid, row.uid)
+        self.info(sid, self.public_snapshot(sid)?.uid)
     }
     pub(crate) fn info(&self, sid: &str, uid: u32) -> Result<SessionInfo> {
         let runtime_dir = self
@@ -291,10 +251,20 @@ impl SessionCore {
         Ok((domain, row, pinned))
     }
     pub fn get_master(&self, sid: &str) -> Result<(u32, u64)> {
-        Ok(self.public_snapshot(sid)?.2)
+        let record = self.public_snapshot(sid)?;
+        let master = self
+            .public_inventory()
+            .live_master(&record)?
+            .ok_or_else(|| {
+                failure(
+                    ErrorCode::MasterNotRecorded,
+                    "session has no live recorded master",
+                )
+            })?;
+        Ok((master.pid, master.start_time))
     }
     pub fn get_attrs(&self, sid: &str) -> Result<Attributes> {
-        Ok(self.public_snapshot(sid)?.1)
+        Ok(self.public_snapshot(sid)?.attributes)
     }
     pub fn update_attrs(
         &self,
@@ -302,8 +272,12 @@ impl SessionCore {
         set: Attributes,
         remove: Vec<String>,
     ) -> Result<()> {
-        if set.contains_key("ready") || remove.iter().any(|name| name == "ready") {
-            return Err(failure(ErrorCode::InvalidArgument, "ready is daemon-owned"));
+        let reserved = |key: &str| matches!(key, "ready" | CREATED_ATTRIBUTE);
+        if set.keys().chain(&remove).any(|name| reserved(name)) {
+            return Err(failure(
+                ErrorCode::InvalidArgument,
+                "reserved session attribute",
+            ));
         }
         let domain = self
             .domain()?
@@ -330,6 +304,12 @@ impl SessionCore {
             ));
         }
         let mut map = pinned.get_attributes()?;
+        if map.get("ready").map(String::as_str) == Some("1") {
+            return Err(failure(
+                ErrorCode::InvalidArgument,
+                "published session attributes are immutable",
+            ));
+        }
         for name in remove {
             map.remove(&name);
         }
@@ -393,7 +373,7 @@ impl SessionCore {
         }
         let info = self.info(&session.id, session.uid)?;
         let mut attrs = pinned.get_attributes()?;
-        attrs.insert("ready".into(), "1".into());
+        let already_published = attrs.insert("ready".into(), "1".into()).as_deref() == Some("1");
         caller.validate()?;
         if domain.scope_identity(pinned.id())? != Some(pinned.identity())
             || self.session_for_process(caller.pid())?.as_ref() != Some(&session)
@@ -414,11 +394,13 @@ impl SessionCore {
         }
         // The marker is the final fallible initialization step; never undo it
         // for reply/signal loss or a later ordinary process-exit race.
-        pinned.replace_attributes(&attrs)?;
-        self.emit(Signal::New {
-            sid: session.id,
-            uid: session.uid,
-        });
+        if !already_published {
+            pinned.replace_attributes(&attrs)?;
+            self.emit(Signal::New {
+                sid: session.id,
+                uid: session.uid,
+            });
+        }
         Ok(info)
     }
     pub fn close_tree(&self, sid: &str, expected: Option<ScopeIdentity>) -> Result<()> {
@@ -477,18 +459,7 @@ impl SessionCore {
         }
     }
     fn has_valid_sessions(&self, uid: u32) -> Result<bool> {
-        for row in self
-            .list_sessions()?
-            .into_iter()
-            .filter(|row| row.uid == uid)
-        {
-            match self.get_session(&row.id) {
-                Ok(_) => return Ok(true),
-                Err(e) if e.public().code == ErrorCode::SessionNotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(false)
+        Ok(!self.public_inventory().sessions_for_uid(uid)?.is_empty())
     }
     pub fn reconcile(&self, uid: u32) -> Result<()> {
         let Some(domain) = self.domain()? else {

@@ -31,6 +31,10 @@ int main(int argc, char **argv) {
         assert(pam_putenv(pam,"XDG_SESSION_ID=stale")==PAM_SUCCESS);
         assert(pam_putenv(pam,"XDG_RUNTIME_DIR=/stale")==PAM_SUCCESS);
         assert(pam_putenv(pam,"XDG_SEAT=supplied-unverified-seat")==PAM_SUCCESS);
+        assert(pam_set_item(pam,PAM_RHOST,"127.0.0.1")==PAM_SUCCESS);
+        assert(pam_set_item(pam,PAM_RUSER,"caller")==PAM_SUCCESS);
+        assert(pam_set_item(pam,PAM_TTY,"tty12")==PAM_SUCCESS);
+        assert(pam_set_item(pam,PAM_XDISPLAY,":42")==PAM_SUCCESS);
         s=pam_open_session(pam,0);
         if (s!=PAM_SUCCESS) { printf("PAMERROR %d\n",s); pam_end(pam,s); return 2; }
         const char *sid=pam_getenv(pam,"XDG_SESSION_ID"), *runtime=pam_getenv(pam,"XDG_RUNTIME_DIR");

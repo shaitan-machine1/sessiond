@@ -1,7 +1,25 @@
 use lib_sessiond::{bus::Client, open_session_with_options, OpenOptions};
 use nix::unistd::User;
 use pamsm::{pam_module, LogLvl, Pam, PamError, PamFlags, PamLibExt, PamServiceModule};
-use std::time::Duration;
+use std::{
+    ffi::{c_int, c_void, CStr},
+    time::Duration,
+};
+
+unsafe extern "C" {
+    fn pam_get_item(pamh: *const c_void, item: c_int, out: *mut *const c_void) -> c_int;
+}
+
+fn extra_item(pam: &Pam, item: c_int) -> Result<Option<&CStr>, PamError> {
+    // pamsm's transparent Pam wraps exactly the incoming pam_handle_t pointer.
+    // Its safe extension currently lacks getters for PAM_TTY and PAM_XDISPLAY.
+    let handle = unsafe { std::ptr::from_ref(pam).cast::<*const c_void>().read() };
+    let mut value = std::ptr::null();
+    if unsafe { pam_get_item(handle, item, &mut value) } != 0 {
+        return Err(PamError::SESSION_ERR);
+    }
+    Ok((!value.is_null()).then(|| unsafe { CStr::from_ptr(value.cast()) }))
+}
 
 struct Options {
     local: OpenOptions,
@@ -32,6 +50,19 @@ fn failed(pam: &Pam, status: PamError, message: impl std::fmt::Display) -> PamEr
     let _ = pam.syslog(LogLvl::ERR, &format!("pam_sessiond_core: {message}"));
     status
 }
+fn record_item(
+    attributes: &mut lib_sessiond::Attributes,
+    key: &str,
+    item: Result<Option<&CStr>, PamError>,
+) -> Result<(), PamError> {
+    if let Some(value) = item? {
+        let value = value.to_str().map_err(|_| PamError::SESSION_ERR)?;
+        if !value.is_empty() {
+            attributes.insert(key.into(), value.into());
+        }
+    }
+    Ok(())
+}
 struct Core;
 impl PamServiceModule for Core {
     fn open_session(pam: Pam, _: PamFlags, args: Vec<String>) -> PamError {
@@ -60,6 +91,17 @@ impl PamServiceModule for Core {
                 },
                 Ok(None) => {}
                 Err(error) => return failed(&pam, PamError::SESSION_ERR, error),
+            }
+        }
+        for (key, item) in [
+            ("SERVICE", pam.get_service()),
+            ("TTY", extra_item(&pam, 3)),      // PAM_TTY
+            ("DISPLAY", extra_item(&pam, 11)), // PAM_XDISPLAY
+            ("REMOTE_HOST", pam.get_rhost()),
+            ("REMOTE_USER", pam.get_ruser()),
+        ] {
+            if let Err(error) = record_item(&mut options.local.initial_attributes, key, item) {
+                return failed(&pam, error, format_args!("cannot record {key}: {error}"));
             }
         }
         let user = match pam.get_user(None) {
@@ -102,6 +144,14 @@ pam_module!(Core);
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copies_nonempty_remote_items_only() {
+        let mut attrs = lib_sessiond::Attributes::new();
+        record_item(&mut attrs, "REMOTE_HOST", Ok(Some(c"localhost"))).unwrap();
+        record_item(&mut attrs, "REMOTE_USER", Ok(Some(c""))).unwrap();
+        record_item(&mut attrs, "XDG_SESSION_CLASS", Ok(None)).unwrap();
+        assert_eq!(attrs, [("REMOTE_HOST".into(), "localhost".into())].into());
+    }
     #[test]
     fn minimal_local_options_reject_legacy_lifecycle_configuration() {
         let options = options(&[

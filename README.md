@@ -32,16 +32,13 @@ sessiond/user/<uid>/service
 ```
 
 Logical UID comes from this root-controlled ancestry, not master credentials,
-filesystem ownership, environment or attributes. Private inventory includes every
-scope. Public metadata exposes a session only when its scope exists, protected
-`ready=1` is stored, and its recorded exact master is alive. Unready/dead-master
-roots are absent from public queries, without query-triggered cleanup. Runtime
-path is a first-class field, with master tracking and opaque attributes queried
-separately. Generic attributes, including SID/runtime-like names, are inert.
-`ready` is the sole reserved key: only sessiond commits it. Initial local SDK
-attributes reserve space for it; PAM core copies only supplied `XDG_SEAT` before
-readiness. Required-core failure returns a PAM error; its dedicated host must end
-rather than continue or reuse the failed session host.
+filesystem ownership, environment or attributes. The local public SDK lists
+valid scopes marked `ready=1`; a recorded master's exit does not unpublish one.
+Optional attributes are publicly readable and immutable after readiness. See
+[public session records](docs/public-sessions.md) for metadata provenance, local
+lookup, leader identity and removal behavior. Required-core failure returns a
+PAM error; its dedicated host must end rather than continue or reuse the failed
+session host.
 
 ## D-Bus
 
@@ -52,10 +49,9 @@ org.SGLogin.Sessiond1.Manager
 ```
 
 See [`dist/dbus/org.SGLogin.Sessiond1.xml`](dist/dbus/org.SGLogin.Sessiond1.xml).
-The complete methods are `ListSessions`, `GetSession`, `GetSessionByPid`,
-`GetSessionMasterPid`, `GetSessionAttrs`, `EnsureSessionReady`,
-`UpdateSessionAttrs`, `ScheduleCloseSession` and `CloseSession`. There are no
-legacy endpoints, aliases or remote-open method.
+Inventory reads are local, not a D-Bus method. The daemon provides by-ID and
+by-process queries (including managed owner), readiness, pre-readiness attribute
+updates and the two close methods. There is no remote-open method.
 
 Mutations require root. Readiness and caller-resolved scheduled close require the bus's authenticated
 **ProcessFD** connection credential; a numeric bus PID is never a substitute.
@@ -75,21 +71,19 @@ manager/runtime cleanup. Blocking close from inside the target subtree is
 rejected. Pending/timeouts/disconnects do not cancel admitted effects. Queues and
 reply waiters are bounded; overload returns `Busy`.
 
-Only the daemon emits `SessionNew` after successful readiness and `SessionRemoved`
-after actual tree removal. Local opening, startup discovery and attribute patches
-do not emit new-session signals. Hints are best effort, not durable/exactly-once
-records; initial PAM seat copying precedes `SessionNew`. Never-ready tree removal
-emits no external lifecycle signal. Clients pin a
-verified root unique owner, subscribe before querying and pump explicitly.
-Owner replacement or overflow requires a new verified client and fresh inventory.
+Only the daemon emits `SessionNew` on publication and `SessionRemoved` after
+removing a published tree itself. Local open, discovery, master death, and
+out-of-band root removal emit no such signal. Clients pin a verified root unique
+owner, subscribe before querying and pump explicitly. Owner replacement or
+overflow requires a new verified client and a fresh local inventory.
 
 ## Reconciliation and restart
 
 Only actual session closure triggers/coalesces separate per-UID reconciliation.
 Startup, local open, readiness, queries and master death do not trigger it.
-Session masters are not continuously watched: their exit immediately makes a
-session publicly invalid and cleanup-eligible, but removal waits for a normal
-closure-triggered pass or explicit/scheduled close. Missing tracking is eligible
+Session masters are not continuously watched. Their exit makes the scope
+cleanup-eligible but does not affect public inventory until removal. Removal
+waits for a normal closure-triggered pass or explicit/scheduled close. Missing tracking is eligible
 when its directory **mtime is at least ten seconds old**; younger/future mtimes
 are not expired. Live unready hosts are not killed merely for unreadiness.
 Malformed records/I/O failures are errors, not invented absence or death.

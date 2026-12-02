@@ -6,7 +6,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
     pub cgroup_root: PathBuf,
-    /// Initial opaque attributes, installed locally before readiness. `ready` is reserved.
+    /// Initial attributes. Publication and creation-time keys are reserved.
     pub initial_attributes: crate::Attributes,
 }
 impl Default for OpenOptions {
@@ -44,13 +44,23 @@ pub fn open_session_with_options(uid: u32, options: &OpenOptions) -> Result<Open
             "cgroup_root must be absolute and NUL-free",
         ));
     }
-    if options.initial_attributes.contains_key("ready") {
+    let created_key = crate::inventory::CREATED_ATTRIBUTE;
+    if options.initial_attributes.contains_key("ready")
+        || options.initial_attributes.contains_key(created_key)
+    {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
-            "ready is daemon-owned",
+            "reserved session attribute",
         ));
     }
-    let mut bounded = options.initial_attributes.clone();
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_micros()).ok())
+        .ok_or_else(|| Error::new(ErrorCode::BackendError, "invalid creation clock"))?;
+    let mut initial = options.initial_attributes.clone();
+    initial.insert(created_key.into(), created.to_string());
+    let mut bounded = initial.clone();
     bounded.insert("ready".into(), "1".into());
     lib_scoped::validate_attributes(&bounded)?;
     let domain = Domain::create(&options.cgroup_root, "sessiond")?;
@@ -98,7 +108,7 @@ pub fn open_session_with_options(uid: u32, options: &OpenOptions) -> Result<Open
             &TargetId::parse("master").expect("literal target"),
             std::process::id(),
         )?;
-        pinned.replace_attributes(&options.initial_attributes)?;
+        pinned.replace_attributes(&initial)?;
         return Ok(OpenedSession { sid, uid });
     }
     Err(Error::new(

@@ -13,6 +13,7 @@ trap 'rm -rf "$work"' EXIT
 cc -Wall -Wextra -Werror -DTEST_UID="$(id -u)" -DTEST_GID="$(id -g)" "$repo/tests/root-manager.c" -o "$work/manager"
 cc -shared -fPIC -Wall -Wextra -Werror "$repo/tests/root-private-pam.c" -lpam -o "$work/private-pam.so"
 SESSIOND_USER_SERVICE_MANAGER="$work/manager" cargo build --manifest-path "$repo/Cargo.toml" --workspace --locked
+cargo build --manifest-path "$repo/Cargo.toml" --locked -p lib-sessiond --example session-inventory
 install -m755 "$repo/target/debug/liblib_sessiond.so" "$work/libsessiond.so.0"
 ln -s libsessiond.so.0 "$work/libsessiond.so"
 cc -Wall -Wextra -Werror -I"$repo/crates/lib-sessiond/include" "$repo/tests/root-e2e.c" -L"$work" -Wl,-rpath,"$work" -lsessiond -lpam -o "$work/host"

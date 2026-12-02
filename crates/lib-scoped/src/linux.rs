@@ -189,6 +189,12 @@ impl Domain {
                     io::Error::new(io::ErrorKind::Unsupported, "no cgroup v2 membership"),
                 )
             })?;
+        self.scope_from_cgroup_path(path)
+    }
+
+    /// Map a previously captured absolute unified cgroup path to this domain.
+    /// This does not establish a process's current membership.
+    pub fn scope_from_cgroup_path(&self, path: &str) -> Result<Option<ScopeId>> {
         if path == self.proc_prefix {
             return Ok(Some(self.root_id()));
         }

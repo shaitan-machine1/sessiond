@@ -8,7 +8,7 @@ use super::Pid;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::process::{PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
-use std::io;
+use std::{io, os::fd::AsRawFd};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessIdentity {
@@ -38,6 +38,30 @@ impl ProcessHandle {
                 errno_to_io(errno)
             }
         })?;
+        Self::from_owned_pidfd(pid, pidfd)
+    }
+
+    /// Duplicate and validate a caller-supplied pidfd without consuming it.
+    pub fn from_pidfd(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<Self> {
+        let pidfd = fd.try_clone_to_owned()?;
+        let number = pidfd.as_raw_fd();
+        let target = std::fs::read_link(format!("/proc/self/fd/{number}"))?;
+        if target.as_os_str() != "anon_inode:[pidfd]" {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{number}"))?;
+        let pid: i32 = info
+            .lines()
+            .find_map(|line| line.strip_prefix("Pid:\t"))
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EPROTO))?;
+        if pid <= 0 {
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
+        }
+        Self::from_owned_pidfd(pid as Pid, pidfd)
+    }
+
+    fn from_owned_pidfd(pid: Pid, pidfd: OwnedFd) -> io::Result<Self> {
         let start_time = read_start_time(pid)?;
         let handle = ProcessHandle {
             identity: ProcessIdentity { pid, start_time },

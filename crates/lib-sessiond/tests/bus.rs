@@ -90,7 +90,9 @@ fn root_owner_pinning_forged_signal_rejection_and_owner_invalidation() {
     owner.release_name(BUS_NAME).unwrap();
     forged.request_name(BUS_NAME, false, false, true).unwrap();
     assert_eq!(event(&client), Event::OwnerReplaced);
-    let error = client.list_sessions().unwrap_err();
+    let error = client
+        .get_session("0123456789abcdef0123456789abcdef")
+        .unwrap_err();
     assert_eq!(error.code, ErrorCode::Transport);
     assert!(error.message.contains("invalidated"));
     assert!(client.subscribe().is_err()); // No silent following/rebinding to replacement.

@@ -120,7 +120,6 @@ fn serve(args: &Args, status: &mut UnixStream) -> anyhow::Result<()> {
         .env("LOGNAME", &user.name)
         .env("SHELL", &user.shell)
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .env("XDG_CONFIG_HOME", user.dir.join(".config"))
         .env("XDG_RUNTIME_DIR", &args.runtime_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

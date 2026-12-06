@@ -1,5 +1,6 @@
-//! Owned runtime-directory deletion. Never follow symlinks or cross mounts.
-use crate::{Error, Result, locking};
+//! Runtime setup trusts administrator paths. Deletion never descends into link
+//! targets or across mounts.
+use crate::{Error, Result, runtime_parent};
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io;
@@ -8,20 +9,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn ensure(parent: &Path, uid: u32, gid: u32) -> Result<PathBuf> {
-    let directory = locking::secure_directory_mode(parent, true, 0o755)
+    let directory = runtime_parent::open_parent(parent, true)
         .map_err(|e| Error::io("open/create runtime parent", e))?;
-    let stat = directory
-        .metadata()
-        .map_err(|e| Error::io("stat runtime parent", e))?;
-    if stat.uid() != 0 || stat.mode() & 0o022 != 0 {
-        return Err(Error::io(
-            "validate runtime parent",
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "runtime parent must be root-controlled",
-            ),
-        ));
-    }
     ensure_owned(&directory, uid, gid).map_err(|e| Error::io("ensure runtime directory", e))?;
     Ok(parent.join(uid.to_string()))
 }
@@ -35,7 +24,7 @@ fn ensure_owned(parent: &File, uid: u32, gid: u32) -> io::Result<()> {
             return Err(error);
         }
     }
-    let directory = open_child(parent, &name)?;
+    let directory = runtime_parent::open_directory_at(parent, &name)?;
     if created {
         // SAFETY: fchown operates on the pinned newly created directory only.
         if unsafe { libc::fchown(directory.as_raw_fd(), uid, gid) } != 0 {
@@ -54,29 +43,31 @@ fn ensure_owned(parent: &File, uid: u32, gid: u32) -> io::Result<()> {
 }
 
 pub(crate) fn remove(parent: &Path, uid: u32) -> Result<()> {
-    let parent = match locking::secure_directory(parent, false) {
+    let parent = match runtime_parent::open_parent(parent, false) {
         Ok(parent) => parent,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(Error::io("open runtime parent", e)),
     };
-    let stat = parent
-        .metadata()
-        .map_err(|e| Error::io("stat runtime parent", e))?;
-    if stat.uid() != 0 || stat.mode() & 0o022 != 0 {
-        return Err(Error::io(
-            "validate runtime parent",
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "runtime parent must be root-controlled",
-            ),
-        ));
-    }
     remove_owned(&parent, uid)
         .map_err(|e| Error::io(format!("remove runtime directory for UID {uid}"), e))
 }
 
 fn remove_owned(parent: &File, uid: u32) -> io::Result<()> {
     let name = CString::new(uid.to_string()).expect("numeric UID");
+    // Remove a link as an entry, never the administrator-selected target.
+    let mut byte = 0u8;
+    // SAFETY: pinned directory and a valid one-byte buffer. The target text is not used.
+    if unsafe {
+        libc::readlinkat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            (&mut byte as *mut u8).cast(),
+            1,
+        )
+    } >= 0
+    {
+        return unlink(parent, &name, 0);
+    }
     let directory = match open_child(parent, &name) {
         Ok(directory) => directory,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -200,15 +191,19 @@ mod tests {
         remove_owned(&parent, uid).unwrap();
     }
     #[test]
-    fn runtime_root_symlinks_and_unsafe_modes_are_rejected() {
+    fn runtime_entry_may_be_a_link_but_cleanup_leaves_its_target_intact() {
         let root = tempfile::tempdir().unwrap();
         let parent = File::open(root.path()).unwrap();
         let uid = parent.metadata().unwrap().uid();
         let runtime = root.path().join(uid.to_string());
         let outside = tempfile::tempdir().unwrap();
+        fs::set_permissions(outside.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(outside.path().join("keep"), "untouched").unwrap();
         symlink(outside.path(), &runtime).unwrap();
-        assert!(remove_owned(&parent, uid).is_err());
-        fs::remove_file(&runtime).unwrap();
+        ensure_owned(&parent, uid, parent.metadata().unwrap().gid()).unwrap();
+        remove_owned(&parent, uid).unwrap();
+        assert!(!runtime.exists());
+        assert!(outside.path().join("keep").is_file());
         fs::create_dir(&runtime).unwrap();
         fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(remove_owned(&parent, uid).is_err());

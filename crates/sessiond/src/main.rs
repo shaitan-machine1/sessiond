@@ -1,5 +1,5 @@
 use clap::{Parser, ValueEnum};
-use sessiond::{SessionCore, config::Config, locking::Singleton, scheduler::Scheduler};
+use sessiond::{SessionCore, config::Config, scheduler::Scheduler};
 use std::fs::File;
 use std::os::fd::{FromRawFd, RawFd};
 use std::path::PathBuf;
@@ -86,7 +86,6 @@ fn main() -> anyhow::Result<()> {
     } else {
         Config::default()
     };
-    let _lifetime = Singleton::acquire(&config.state_dir)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;

@@ -108,7 +108,7 @@ mod tests {
         let domain = Domain::create(root.path(), "sessiond").unwrap();
         let config = Config {
             cgroup_root: root.path().to_owned(),
-            state_dir: root.path().join("must-not-touch"),
+            runtime_parent: root.path().join("must-not-touch"),
             ..Config::default()
         };
         (root, domain, SessionCore::new(config).unwrap())

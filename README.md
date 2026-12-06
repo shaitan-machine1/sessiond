@@ -10,8 +10,7 @@ Linux cgroup-v2 containment is authoritative; there is no session database.
 - **lib-sessiond**: synchronous local self-opening, shared protocol types,
   blocking Rust client and dynamic C SDK. No executor or lifecycle locks.
 - **sessiond**: Tokio server, four fixed effect workers, bounded admission,
-  per-UID effect lanes and a root-controlled lifetime singleton
-  lock. Only the daemon reads full lifecycle configuration.
+  and per-UID effect lanes. Only the daemon reads full lifecycle configuration.
 - **pam-sessiond-core**: required local open and authoritative `XDG_SESSION_ID`;
   close resolves current membership and schedules daemon teardown without waiting.
 - **pam-sessiond-ready**: optional-in-PAM readiness and validated
@@ -100,8 +99,9 @@ that dies before contacting sessiond may wait until the next normal trigger.
 
 Grace deadlines/completion results are memory-only. Restart queries actual
 scope/marker/master state without running reconciliation or restoring grace intent;
-that host can need a new explicit close. A singleton lock is retained until
-accepted effects quiesce even on bus loss. Live manager workers survive daemon
+that host can need a new explicit close. `sessiond` stops admission and drains
+accepted effects even on bus loss. The supervisor must wait for process exit
+before restarting; overlapping launches are unsupported. Live manager workers survive daemon
 loss and are reused through exact service-master tracking, not restarted blindly.
 Orphan adoption/reaping belongs to the parent subreaper/PID 1; a new daemon cannot
 wait for an already-adopted unrelated child. The private harness verifies this
@@ -109,7 +109,11 @@ with its own subreaper. Direct children remain reaped while their daemon lives.
 
 ## Manager and configuration
 
-See [`dist/sessiond.conf`](dist/sessiond.conf). Default `min_uid = 1000` skips
+See [`dist/sessiond.conf`](dist/sessiond.conf). `cgroup_root` and `runtime_parent`
+are administrator-managed paths and can use symlinks. A per-UID runtime entry
+may link to a UID-owned directory with mode `0700`; cleanup unlinks the entry
+without deleting its target, and never follows links inside a runtime directory.
+Default `min_uid = 1000` skips
 manager work below the threshold, **not runtime setup or existing-resource
 cleanup**. Zero enables every UID. Below-threshold readiness does not require a
 working launcher/manager or writable home. NSS lookup runs in a fresh exec'd

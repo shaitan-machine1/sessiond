@@ -79,9 +79,8 @@ def main(parent):
 
     def start(min_uid=4294967295, launcher=None):
         nonlocal daemon
-        config = f'''cgroup_root = "{root}"
+        config = f'''cgroup_root = "{work}/cgroups"
 runtime_parent = "{work}/runtime"
-state_dir = "{work}/state"
 [session]
 close_grace = "100ms"
 [session.shutdown]
@@ -144,6 +143,9 @@ scope_timeout = "200ms"
         process.wait(timeout=5)
 
     try:
+        (work / "cgroups").symlink_to(root, target_is_directory=True)
+        (work / "real-runtime").mkdir(mode=0o755)
+        (work / "runtime").symlink_to("real-runtime", target_is_directory=True)
         pamdir = work / "pam.d"
         pamdir.mkdir()
         fragment = (repo / "dist/pam/sessiond-session").read_text().replace("pam_sessiond_core.so", str(repo / "target/debug/libpam_sessiond_core.so") + f" cgroup_root={root}").replace("pam_sessiond_ready.so", str(repo / "target/debug/libpam_sessiond_ready.so"))
@@ -159,7 +161,7 @@ scope_timeout = "200ms"
         # Required core succeeds with no daemon; optional readiness clears stale
         # runtime but preserves authoritative SID. No manager/runtime is created.
         first, sid = host(pam=True)
-        assert scope(sid).exists() and not (work / "runtime").exists()
+        assert scope(sid).exists() and not (work / "runtime" / str(uid)).exists()
         assert command(first, "ready")[0] == "ERROR" and first.poll() is None
         failedhost, hidden_sid = host(pam=True)
         start(launcher="/definitely/missing/sessiond-launcher")

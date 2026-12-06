@@ -38,7 +38,6 @@ EOF
 cat >"$work/sessiond.conf" <<EOF
 cgroup_root = "$work/cgroups"
 runtime_parent = "$work/user"
-state_dir = "$work/state"
 EOF
 dbus-daemon --nofork --config-file="$work/bus.conf" >"$work/bus.log" 2>&1 & bus=$!
 export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$work/bus"
@@ -46,8 +45,6 @@ for _ in $(seq 1 100); do [[ ! -S $work/bus ]] || break; sleep .02; done
 "$bins/sessiond" --config "$work/sessiond.conf" >"$work/daemon.log" 2>&1 & daemon=$!
 for _ in $(seq 1 100); do busctl --address="$DBUS_SYSTEM_BUS_ADDRESS" list --acquired 2>/dev/null | grep -q org.SGLogin.Sessiond1 && break; sleep .02; done
 "$stage/smoke" "$DBUS_SYSTEM_BUS_ADDRESS"
-# Stable lock cannot be replaced, and a second daemon does not acquire a bus name.
-if "$bins/sessiond" --config "$work/sessiond.conf" >"$work/duplicate.log" 2>&1; then exit 1; fi
 call=(busctl --address="$DBUS_SYSTEM_BUS_ADDRESS" call org.SGLogin.Sessiond1 /org/SGLogin/Sessiond1 org.SGLogin.Sessiond1.Manager)
 if runuser -u nobody -- "${call[@]}" EnsureSessionReady >"$work/nonroot.log" 2>&1; then exit 1; fi
 grep -q root-only "$work/nonroot.log"
@@ -64,4 +61,10 @@ mkdir -p "$work/cgroups/sessiond/user/1000/session/$sid"
 for _ in $(seq 1 100); do busctl --address="$DBUS_SYSTEM_BUS_ADDRESS" list --acquired 2>/dev/null | grep -q org.SGLogin.Sessiond1 && break; sleep .02; done
 "$stage/smoke" "$DBUS_SYSTEM_BUS_ADDRESS" "$sid"
 [[ ! -e $work/user && -d $work/cgroups/sessiond/user/1000/session/$sid ]]
+# A lost bus must cause the daemon to exit, without requiring a supervisor signal.
+kill -TERM "$bus"; wait "$bus"; bus=
+for _ in $(seq 1 100); do kill -0 "$daemon" 2>/dev/null || break; sleep .02; done
+if kill -0 "$daemon" 2>/dev/null; then echo 'daemon did not exit after bus loss' >&2; exit 1; fi
+wait "$daemon" || :  # loss of the bus may be reported as a service failure
+daemon=
 echo 'private-bus daemon/C SDK tests passed (no real-cgroup acceptance)'

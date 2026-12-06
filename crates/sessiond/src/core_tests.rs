@@ -28,7 +28,6 @@ pub(super) fn fixture(
         Config {
             cgroup_root: root.path().into(),
             runtime_parent: root.path().join("runtime"),
-            state_dir: root.path().join("state"),
             linger,
             ..Config::default()
         },

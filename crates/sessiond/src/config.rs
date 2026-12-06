@@ -72,7 +72,6 @@ pub struct Config {
     pub user_service_manager: ManagerConfig,
     pub cgroup_root: PathBuf,
     pub runtime_parent: PathBuf,
-    pub state_dir: PathBuf,
     pub linger: bool,
 }
 impl Default for Config {
@@ -82,7 +81,6 @@ impl Default for Config {
             user_service_manager: ManagerConfig::default(),
             cgroup_root: "/sys/fs/cgroup".into(),
             runtime_parent: "/run/user".into(),
-            state_dir: "/run/sessiond".into(),
             linger: false,
         }
     }
@@ -130,7 +128,6 @@ impl Config {
         for (name, path) in [
             ("cgroup_root", &self.cgroup_root),
             ("runtime_parent", &self.runtime_parent),
-            ("state_dir", &self.state_dir),
             ("launcher", &self.user_service_manager.launcher),
         ] {
             anyhow::ensure!(path.is_absolute(), "{name} must be absolute");
@@ -160,6 +157,7 @@ mod tests {
         assert_eq!(config.session.close_grace, Duration::ZERO);
         assert_eq!(config.session.shutdown.mode, ShutdownMode::Master);
         for old in [
+            "state_dir='/run/sessiond'",
             "[session.shutdown]\nmode='leader'",
             "[session.shutdown]\nleader_timeout='1s'",
             "[session]\nopen_timeout='1s'",

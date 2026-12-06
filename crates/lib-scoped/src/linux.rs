@@ -641,13 +641,7 @@ pub(crate) fn pin_identity(expected: ProcessIdentity) -> io::Result<Option<Proce
 pub(crate) fn open_at(dir: &File, name: &str, flags: i32) -> io::Result<File> {
     let name = cstring(name)?;
     // SAFETY: pinned directory, valid C name, no O_CREAT, checked return value.
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags | libc::O_CLOEXEC) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -658,7 +652,7 @@ pub(crate) fn open_at(dir: &File, name: &str, flags: i32) -> io::Result<File> {
 fn open_directory(path: &Path) -> io::Result<File> {
     fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
         .open(path)
 }
 
@@ -974,12 +968,22 @@ mod tests {
     }
 
     #[test]
-    fn scope_components_do_not_follow_symlinks() {
-        let (root, domain) = fixture();
-        let outside = tempfile::tempdir().unwrap();
-        symlink(outside.path(), root.path().join("test/escape")).unwrap();
-        assert!(domain.create_scope(&id("test/escape/child")).is_err());
-        assert!(!outside.path().join("child").exists());
+    fn administrator_cgroup_root_may_be_a_symlink() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("root");
+        let alias = parent.path().join("alias");
+        fs::create_dir(&root).unwrap();
+        symlink(&root, &alias).unwrap();
+        let domain = Domain::create(&alias, "test").unwrap();
+        domain.create_scope(&id("test/child")).unwrap();
+        assert!(root.join("test/child").is_dir());
+        assert!(
+            Domain::open(&alias, "test")
+                .unwrap()
+                .scope_identity(&id("test/child"))
+                .unwrap()
+                .is_some()
+        );
     }
     #[test]
     fn existing_scope_with_missing_events_is_not_drained() {

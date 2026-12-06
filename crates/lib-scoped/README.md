@@ -10,9 +10,10 @@ There is no D-Bus transport, lock, automatic GC, runtime, or library-owned threa
 `Domain::create(...)` explicitly creates one domain if absent. Neither creates
 missing ancestors. All `ScopeId`s include the domain, for example
 `sessiond/user/1000/session/0123`. APIs reject traversal and IDs outside the
-selected domain. Path components and control files are opened without following
-symlinks; multi-step operations use pinned descriptors. The library acts with
-the caller's permissions and does not introduce unprivileged creation policy.
+selected domain. The configured cgroup root is an administrator-managed path
+and may be a symlink. Below it the library relies on kernel cgroupfs entries;
+multi-step operations use pinned descriptors. The library acts with the
+caller's permissions and does not introduce unprivileged creation policy.
 
 `pin_scope` exposes a descriptor-backed `ScopeHandle` for coordination that
 must not follow a replacement generation at the same path.

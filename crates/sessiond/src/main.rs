@@ -100,8 +100,8 @@ fn main() -> anyhow::Result<()> {
             ready,
         )
         .await;
-        // Keep the lifetime lock held until every admitted effect has completed.
-        // Grace deadlines are not reset; accepted cleanup remains owned here.
+        // Do not exit for the supervisor to restart us until admitted effects
+        // have finished. Grace deadlines are not reset by bus loss.
         scheduler.shutdown();
         result
     })

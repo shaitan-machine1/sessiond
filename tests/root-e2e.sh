@@ -4,7 +4,7 @@
 set -euo pipefail
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 [[ $EUID != 0 ]] || { echo 'build as an ordinary user' >&2; exit 77; }
-for command in cargo cc sudo dbus-daemon busctl python3 unshare mount; do command -v "$command" >/dev/null || exit 77; done
+for command in cargo cc sudo dbus-daemon busctl python3 unshare mount umount; do command -v "$command" >/dev/null || exit 77; done
 sudo -n true || exit 77
 sudo -n unshare --mount --propagation private true || { echo 'SKIP: private mount namespace unavailable' >&2; exit 77; }
 "$repo/tests/cgroup.sh"

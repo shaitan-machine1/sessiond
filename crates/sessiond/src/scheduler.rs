@@ -280,7 +280,7 @@ impl Scheduler {
             .stopping = true;
         self.inner.changed.notify_all();
     }
-    /// Drain accepted work and join ALL workers while the lifetime lock is held.
+    /// Drain accepted work and join all effect workers before process exit.
     pub fn shutdown(&self) {
         self.stop_admission();
         for worker in self

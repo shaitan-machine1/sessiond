@@ -77,12 +77,12 @@ def main(parent):
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout)["data"] if result.stdout.strip() else []
 
-    def start(min_uid=4294967295, launcher=None):
+    def start(min_uid=4294967295, launcher=None, grace='100ms'):
         nonlocal daemon
         config = f'''cgroup_root = "{work}/cgroups"
 runtime_parent = "{work}/runtime"
 [session]
-close_grace = "100ms"
+close_grace = "{grace}"
 [session.shutdown]
 mode = "scope"
 master_timeout = "100ms"
@@ -156,7 +156,7 @@ scope_timeout = "200ms"
         subprocess.run(["mount", "--bind", pamdir, "/etc/pam.d"], check=True)
         policy = repo / "dist/dbus/org.SGLogin.Sessiond1.conf"
         (work / "bus.conf").write_text(f'''<busconfig><type>system</type><listen>unix:path={work}/bus</listen><auth>EXTERNAL</auth><policy context="default"><allow user="*"/><allow send_type="method_call"/><allow send_type="method_return"/><allow send_type="error"/><allow send_type="signal"/><allow receive_type="method_call"/><allow receive_type="method_return"/><allow receive_type="error"/><allow receive_type="signal"/></policy><include>{policy}</include></busconfig>''')
-        spawn(["dbus-daemon", "--nofork", "--config-file=" + str(work / "bus.conf")], "bus.log")
+        broker = spawn(["dbus-daemon", "--nofork", "--config-file=" + str(work / "bus.conf")], "bus.log")
         wait_for(lambda: (work / "bus").exists(), "private bus")
         # Required core succeeds with no daemon; optional readiness clears stale
         # runtime but preserves authoritative SID. No manager/runtime is created.
@@ -249,7 +249,36 @@ scope_timeout = "200ms"
             waited, _ = os.waitpid(pid, 0)
             assert waited == pid  # explicit adoption/reaping, not setsid folklore
         adopted.clear()
-        print("real-cgroup local/PAM/readiness/restart/manager/drain tests passed")
+        stop()
+
+        # Lose the private bus while a grace-delayed close is already accepted.
+        # The daemon must finish it before exiting, without descending into a
+        # mount placed inside the runtime directory by this private fixture.
+        start(grace='2s')
+        last, sid = host()
+        ready(last)
+        runtime = work / 'runtime' / str(uid)
+        mountpoint = runtime / 'mount'
+        outside = work / 'outside'
+        mountpoint.mkdir()
+        outside.mkdir()
+        (outside / 'keep').write_text('leave intact')
+        subprocess.run(['mount', '--bind', outside, mountpoint], check=True)
+        try:
+            subprocess.run([built / 'host', 'exec', scope(sid), shutil.which(endpoint[0]),
+                            *endpoint[1:], 'ScheduleCloseSession'], env=env, check=True, timeout=5)
+            assert scope(sid).exists(), 'scheduled work must still be pending at bus loss'
+            broker.terminate()
+            broker.wait(timeout=5)
+            daemon.wait(timeout=10)
+            daemon = None
+            assert not scope(sid).exists(), 'daemon exit lost an accepted close'
+            last.wait(timeout=5)
+            assert (mountpoint / 'keep').read_text() == 'leave intact'
+            assert (outside / 'keep').read_text() == 'leave intact'
+        finally:
+            subprocess.run(['umount', mountpoint], check=True)
+        print("real-cgroup local/PAM/readiness/restart/manager/bus-loss drain tests passed")
     finally:
         if (root / "cgroup.kill").exists():
             (root / "cgroup.kill").write_text("1\n")

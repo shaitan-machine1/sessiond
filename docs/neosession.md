@@ -26,21 +26,20 @@ and moves to `sessiond/neosession-landing` before bounded freeze/TERM/thaw/wait
 and, if necessary, `cgroup.kill` with another bounded wait. Only confirmed drain
 permits runtime removal. Cleanup does not traverse symlinks or mount points.
 
-Manual reconciliation takes one explicit UID and SID. It only tears down a
-Neosession scope whose exact recorded master has exited, and refuses ambiguous
-ownership or missing master records. It uses the same lock and teardown as
-normal close. No daemon, background watcher, or automatic sweep reconciles
-abandoned logins. A process killed before it records ownership or the master
-can leave incomplete state that the tool intentionally will not guess how to
-remove. A teardown failure can leave an unready scope for a later explicit
-retry after the host exits. Administrative commands are provided by loginctl,
-not a separate Neosession daemon or CLI.
+Run `sessionctl reconcile` as root to check all UIDs and session scopes once,
+including unready scopes left by failed cleanup. It takes no session selector.
+It skips live masters and non-Neosession sessions, and tears down only
+verified Neosession scopes whose exact recorded master has exited. It uses the
+same lock and teardown as normal close. Missing or ambiguous ownership or
+master records are left alone and reported. One failure does not prevent
+cleanup of other logins, but makes the command exit nonzero. No D-Bus, daemon,
+background watcher, or automatic sweep is involved.
 
 The profile defaults to `/sys/fs/cgroup` and `/run/neosession`. The module's
 `cgroup_root=` and `runtime_root=` overrides are for an administrator's trusted
 alternate roots or disposable fixtures. Neosession rejects symlink components
-and unsafe ancestors for its runtime root. Manual repair of a non-default
-fixture must be given the same roots; never point a test at the live domain.
+and unsafe ancestors for its runtime root. `sessionctl` uses only the default
+roots; the isolated harness exposes its own disposable roots there.
 
 Run `bash tests/neosession.sh` as an ordinary user with noninteractive `sudo`
 for the isolated root phase. The harness uses private mount and PID namespaces,

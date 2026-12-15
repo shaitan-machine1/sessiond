@@ -1,9 +1,13 @@
 //! Synchronous, daemonless session lifecycle for the privileged PAM host.
+mod reconcile;
 mod runtime;
+
+pub use reconcile::{ReconcileReport, reconcile_all};
 
 use lib_scoped::{Domain, ScopeHandle, ScopeId, TargetId, TargetStatus, well_known};
 use lib_sessiond::{Attributes, Error, ErrorCode, OpenOptions, Result, allocate_session};
 use std::{
+    fs::File,
     io,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -182,8 +186,22 @@ fn cleanup(domain: &Domain, uid: u32, sid: &str, options: &Options, close: bool)
         .map_err(|e| path_error("lock Neosession runtime root", e))?;
     let id = well_known::sessiond_user_session(uid, sid).expect("validated session ID");
     let scope = domain.pin_scope(&id)?;
-    let mut attributes = scope.get_attributes()?;
-    let root_id = runtime::generation(&root).map_err(|e| path_error("stat Neosession root", e))?;
+    let attributes = scope.get_attributes()?;
+    cleanup_scope(domain, &scope, &root, attributes, uid, sid, close)
+}
+
+fn cleanup_scope(
+    domain: &Domain,
+    scope: &ScopeHandle,
+    root: &File,
+    mut attributes: Attributes,
+    uid: u32,
+    sid: &str,
+    close: bool,
+) -> Result<()> {
+    let id = scope.id();
+    current(domain, scope)?;
+    let root_id = runtime::generation(root).map_err(|e| path_error("stat Neosession root", e))?;
     if attributes.get(ROOT) != Some(&root_id) {
         return Err(Error::new(
             ErrorCode::NotAuthorized,
@@ -193,8 +211,8 @@ fn cleanup(domain: &Domain, uid: u32, sid: &str, options: &Options, close: bool)
     let worker = std::process::id();
     let inside = domain
         .scope_of(worker)?
-        .is_some_and(|current| current.is_or_is_under(&id));
-    match domain.target_status(&id, &master())? {
+        .is_some_and(|current| current.is_or_is_under(id));
+    match domain.target_status(id, &master())? {
         TargetStatus::Running(master)
             if close
                 && inside
@@ -217,17 +235,17 @@ fn cleanup(domain: &Domain, uid: u32, sid: &str, options: &Options, close: bool)
     let expected = attributes.get(RUNTIME).map(String::as_str);
     // Verify runtime ownership before any state changes. If the directory is
     // absent, this may be a retry after runtime removal but before final rmdir.
-    let runtime = runtime::verify(&root, sid, uid, expected)
+    let runtime = runtime::verify(root, sid, uid, expected)
         .map_err(|e| path_error("verify Neosession runtime", e))?;
-    withdraw(&scope, &mut attributes)?;
+    withdraw(scope, &mut attributes)?;
     if close {
         landing(domain)?.move_process(worker)?;
     }
-    drain(domain, &scope)?;
+    drain(domain, scope)?;
     if let Some(dir) = runtime {
-        runtime::remove(&root, sid, dir).map_err(|e| path_error("remove session runtime", e))?;
+        runtime::remove(root, sid, dir).map_err(|e| path_error("remove session runtime", e))?;
     }
-    remove_scopes(domain, &scope)
+    remove_scopes(domain, scope)
 }
 
 fn withdraw(scope: &ScopeHandle, attributes: &mut Attributes) -> Result<()> {

@@ -15,6 +15,9 @@ Linux cgroup-v2 containment is authoritative; there is no session database.
   close resolves current membership and schedules daemon teardown without waiting.
 - **pam-sessiond-ready**: optional-in-PAM readiness and validated
   `XDG_RUNTIME_DIR`; close is a no-op.
+- **pam-neosession**: an alternative PAM profile using the same local inventory,
+  with synchronous teardown and a per-login runtime. It uses no daemon, D-Bus,
+  or per-UID manager. See [Neosession](docs/neosession.md).
 - **sessiond-user-launcher**: private synchronous PAM host, credential-exec stage
   and foreground-manager reaper. It has no public SDK/scoped dependency.
 

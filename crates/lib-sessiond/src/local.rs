@@ -1,5 +1,5 @@
 use crate::{Error, ErrorCode, Result};
-use lib_scoped::{Domain, ScopeId, TargetId, well_known};
+use lib_scoped::{Domain, ScopeHandle, ScopeId, TargetId, well_known};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
@@ -30,6 +30,18 @@ pub fn open_session(uid: u32) -> Result<OpenedSession> {
     open_session_with_options(uid, &OpenOptions::default())
 }
 pub fn open_session_with_options(uid: u32, options: &OpenOptions) -> Result<OpenedSession> {
+    let draft = allocate_session(uid, options)?;
+    draft.scope.move_process(std::process::id())?;
+    draft.scope.assign_target(&master(), std::process::id())?;
+    draft.scope.replace_attributes(&draft.attributes)?;
+    Ok(draft.session)
+}
+
+fn master() -> TargetId {
+    TargetId::parse("master").expect("literal target")
+}
+
+fn initial_attributes(options: &OpenOptions) -> Result<crate::Attributes> {
     // SAFETY: no arguments, no side effects.
     if unsafe { libc::geteuid() } != 0 {
         return Err(Error::new(
@@ -63,6 +75,23 @@ pub fn open_session_with_options(uid: u32, options: &OpenOptions) -> Result<Open
     let mut bounded = initial.clone();
     bounded.insert("ready".into(), "1".into());
     lib_scoped::validate_attributes(&bounded)?;
+    Ok(initial)
+}
+
+/// Newly allocated, empty session scope. The caller owns migration, recording
+/// the master, and cleanup. No inventory record has been published yet.
+pub struct SessionDraft {
+    pub session: OpenedSession,
+    pub scope: ScopeHandle,
+    pub domain: Domain,
+    pub attributes: crate::Attributes,
+}
+
+pub fn allocate_session(uid: u32, options: &OpenOptions) -> Result<SessionDraft> {
+    let attributes = initial_attributes(options)?;
+    if uid == u32::MAX {
+        return Err(Error::new(ErrorCode::InvalidArgument, "invalid UID"));
+    }
     let domain = Domain::create(&options.cgroup_root, "sessiond")?;
     if let Some(scope) = domain.scope_of(std::process::id())? {
         let parts: Vec<_> = scope.segments().collect();
@@ -102,14 +131,12 @@ pub fn open_session_with_options(uid: u32, options: &OpenOptions) -> Result<Open
             Err(e) if e.is_already_exists() => continue,
             Err(e) => return Err(e.into()),
         }
-        let pinned = domain.pin_scope(&id)?;
-        pinned.move_process(std::process::id())?;
-        pinned.assign_target(
-            &TargetId::parse("master").expect("literal target"),
-            std::process::id(),
-        )?;
-        pinned.replace_attributes(&initial)?;
-        return Ok(OpenedSession { sid, uid });
+        return Ok(SessionDraft {
+            session: OpenedSession { sid, uid },
+            scope: domain.pin_scope(&id)?,
+            domain,
+            attributes,
+        });
     }
     Err(Error::new(
         ErrorCode::BackendError,

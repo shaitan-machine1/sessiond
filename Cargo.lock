@@ -468,6 +468,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "neosession"
+version = "0.2.0"
+dependencies = [
+ "lib-scoped",
+ "lib-sessiond",
+ "rustix",
+ "tempfile",
+]
+
+[[package]]
 name = "nix"
 version = "0.31.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -509,6 +519,16 @@ checksum = "9aa2b01e1d916879f73a53d01d1d6cee68adbb31d6d9177a8cfce093cced1d50"
 dependencies = [
  "futures-core",
  "pin-project-lite",
+]
+
+[[package]]
+name = "pam-neosession"
+version = "0.2.0"
+dependencies = [
+ "lib-sessiond",
+ "neosession",
+ "nix",
+ "pamsm",
 ]
 
 [[package]]

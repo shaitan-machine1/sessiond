@@ -9,7 +9,10 @@ pub use lib_scoped::{ProcessHandle, ProcessIdentity};
 #[cfg(feature = "local-open")]
 mod local;
 #[cfg(feature = "local-open")]
-pub use local::{OpenOptions, OpenedSession, open_session, open_session_with_options};
+pub use local::{
+    OpenOptions, OpenedSession, SessionDraft, allocate_session, open_session,
+    open_session_with_options,
+};
 use std::collections::BTreeMap;
 
 pub type Attributes = BTreeMap<String, String>;

@@ -2,6 +2,8 @@
 members = [
   "crates/lib-scoped",
   "crates/lib-sessiond",
+  "crates/neosession",
+  "crates/pam-neosession",
   "crates/pam-sessiond-core",
   "crates/pam-sessiond-ready",
   "crates/sessiond",

@@ -25,8 +25,10 @@ The metadata and exact master record are publicly readable. The marker gates
 SDK visibility, not confidentiality. Writes are restricted to trusted
 publishers; daemon attribute updates are serialized with readiness in the
 same per-UID lane. The creation timestamp and `ready` are not patchable, and
-no attributes may be patched after publication. Only sessiond publishes
-`ready=1`, after checking caller, target and runtime/manager preparation.
+clients cannot patch attributes after publication. The sessiond daemon publishes
+`ready=1` after checking caller, target and runtime/manager preparation.
+Alternatively, the daemonless Neosession PAM host publishes the same marker
+after setting up the per-login runtime and PAM environment.
 
 A ready session remains public after its exact master exits, including when
 other processes remain in the tree. The leader query nevertheless requires a
@@ -36,7 +38,9 @@ leader. A saved identity is not a live process handle or proof of authority.
 `ScheduleCloseSession` and `CloseSession` can lead to reconciliation of other
 scopes of the same UID under the normal lifecycle rules. Master death alone
 does not schedule a pass. There are no public opening or closing states: a
-pending teardown is still visible until the scope is gone.
+pending sessiond teardown is still visible until the scope is gone. Neosession
+withdraws the marker before draining the subtree, so its record no longer
+appears once that teardown begins.
 
 Only sessiond sends `SessionNew` on publication and `SessionRemoved` after
 it removes a published session tree. A scope removed out of band by root is

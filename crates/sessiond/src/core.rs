@@ -81,6 +81,7 @@ struct Observation {
     maintenance: Option<Instant>,
     logins: BTreeSet<(u32, String)>,
     uids: BTreeSet<u32>,
+    shared: BTreeSet<u32>,
     watch_error_logged: bool,
 }
 pub struct SessionCore {
@@ -221,9 +222,18 @@ impl SessionCore {
     /// UID's manager transition. Returns a request for independent startup.
     pub(crate) fn reconcile(&self, uid: u32) -> Result<bool> {
         let domain = self.domain()?;
-        let valid = self.has_login(uid)?;
+        let mut valid = self.has_login(uid)?;
         if valid {
-            self.ensure_user_resources(uid)?;
+            match self.ensure_user_resources(uid) {
+                Ok(()) => (),
+                Err(Error::Public(error)) if error.code == ErrorCode::NoSession => {
+                    // Last close raced acquisition. Don't drop the teardown
+                    // work merely because an inventory observation saw neither
+                    // edge of this login's lifetime.
+                    valid = false;
+                }
+                Err(error) => return Err(error),
+            }
         }
         if valid || self.config.linger {
             if uid < self.config.user_service_manager.min_uid {
@@ -382,7 +392,8 @@ impl SessionCore {
         } else {
             state.watch_error_logged = false;
         }
-        if !periodic && !watch.unwrap_or(false) {
+        let topology_changed = watch.unwrap_or(false);
+        if !periodic && !topology_changed {
             return Ok(BTreeSet::new());
         }
         state.last = Some(now);
@@ -393,6 +404,7 @@ impl SessionCore {
             .map(|row| (row.uid, row.sid))
             .collect();
         let mut uids: BTreeSet<_> = inventory.managed_uids()?.into_iter().collect();
+        let mut shared = BTreeSet::new();
         if let Some(parent) = self.parent(false)? {
             for name in parent
                 .entries()
@@ -405,11 +417,19 @@ impl SessionCore {
                         .inspect(Runtime::User(uid))
                         .is_ok_and(|entry| entry.is_some())
                 {
-                    uids.insert(uid);
+                    shared.insert(uid);
                 }
             }
         }
+        uids.extend(&shared);
         let mut dirty: BTreeSet<_> = uids.symmetric_difference(&state.uids).copied().collect();
+        // A login can acquire a mount and close between snapshots. The UID
+        // parent may already have been known, so track the runtime separately.
+        dirty.extend(shared.difference(&state.shared).copied());
+        if topology_changed && !self.config.linger {
+            let logged_in: BTreeSet<_> = logins.iter().map(|(uid, _)| *uid).collect();
+            dirty.extend(shared.difference(&logged_in).copied());
+        }
         if state
             .maintenance
             .is_none_or(|last| now - last >= Duration::from_secs(10))
@@ -433,6 +453,7 @@ impl SessionCore {
         }
         state.logins = logins;
         state.uids = uids;
+        state.shared = shared;
         Ok(dirty)
     }
     fn emit(&self, signal: Signal) {

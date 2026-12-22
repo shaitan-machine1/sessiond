@@ -468,16 +468,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "neosession"
-version = "0.2.0"
-dependencies = [
- "lib-scoped",
- "lib-sessiond",
- "rustix",
- "tempfile",
-]
-
-[[package]]
 name = "nix"
 version = "0.31.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -522,31 +512,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "pam-neosession"
-version = "0.2.0"
-dependencies = [
- "lib-sessiond",
- "neosession",
- "nix",
- "pamsm",
-]
-
-[[package]]
-name = "pam-sessiond-core"
+name = "pam-sessiond"
 version = "0.2.0"
 dependencies = [
  "humantime",
  "lib-sessiond",
  "nix",
- "pamsm",
-]
-
-[[package]]
-name = "pam-sessiond-ready"
-version = "0.2.0"
-dependencies = [
- "humantime",
- "lib-sessiond",
  "pamsm",
 ]
 

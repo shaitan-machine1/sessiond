@@ -1,16 +1,22 @@
-//! Daemon-owned lifecycle effects. The scheduler owns per-UID serialization.
-use crate::{config::Config, inventory, runtime, shutdown, startup};
+//! Read-only login inventory and daemon-owned shared resource effects.
+use crate::{config::Config, shutdown, startup};
 use lib_scoped::{
-    Domain, ProcessHandle, ScopeHandle, ScopeId, ScopeIdentity, TargetId, TargetStatus, well_known,
+    Domain, ProcessHandle, ScopeHandle, ScopeId, SessionTreeWatch, TargetId, TargetStatus,
+    well_known,
 };
 use lib_sessiond::{
     Attributes, ErrorCode, SessionInfo,
-    inventory::{CREATED_ATTRIBUTE, Inventory, SessionRecord},
+    inventory::{Inventory, SessionRecord},
+    runtime::{Instance, Parent, Runtime, USER_RUNTIME_PARENT},
 };
-use std::io;
-use std::process::Child;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::{
+    collections::BTreeSet,
+    io,
+    path::PathBuf,
+    process::Child,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]
@@ -19,10 +25,6 @@ pub enum Error {
     Containment(#[from] lib_scoped::Error),
     #[error(transparent)]
     Public(#[from] lib_sessiond::Error),
-    #[error("invalid session ID: {0}")]
-    InvalidSession(String),
-    #[error("session ID appears under multiple UIDs: {0}")]
-    AmbiguousSession(String),
     #[error("invalid configuration: {0}")]
     Configuration(String),
     #[error("{operation}: {source}")]
@@ -50,9 +52,8 @@ impl Error {
         }
     }
     pub fn public(&self) -> lib_sessiond::Error {
-        let code = match &self {
+        let code = match self {
             Self::Public(error) => return error.clone(),
-            Self::InvalidSession(_) => ErrorCode::InvalidArgument,
             Self::Incomplete { .. } => ErrorCode::CleanupFailed,
             Self::Startup(_) => ErrorCode::ReadinessFailed,
             _ => ErrorCode::BackendError,
@@ -63,27 +64,6 @@ impl Error {
 pub(crate) fn failure(code: ErrorCode, message: impl Into<String>) -> Error {
     lib_sessiond::Error::new(code, message).into()
 }
-fn session_lookup_error(error: lib_scoped::Error) -> Error {
-    if error.is_not_found() {
-        failure(
-            ErrorCode::SessionNotFound,
-            "session disappeared during lookup",
-        )
-    } else {
-        error.into()
-    }
-}
-fn initializer_expired(modified: lib_scoped::Timestamp, now: SystemTime) -> Result<bool> {
-    let time = modified
-        .to_system_time()
-        .ok_or_else(|| failure(ErrorCode::BackendError, "unrepresentable modified_at"))?;
-    Ok(now
-        .duration_since(time)
-        .is_ok_and(|age| age >= Duration::from_secs(10)))
-}
-#[cfg(test)]
-#[path = "core_tests.rs"]
-mod tests;
 pub(crate) fn master() -> TargetId {
     TargetId::parse("master").expect("literal target")
 }
@@ -93,15 +73,22 @@ pub enum Signal {
     New { sid: String, uid: u32 },
     Removed { sid: String, uid: u32 },
 }
-pub struct CloseCompletion {
-    pub generation: ScopeIdentity,
-    pub result: tokio::sync::watch::Sender<Option<lib_sessiond::Result<()>>>,
+
+#[derive(Default)]
+struct Observation {
+    watch: Option<SessionTreeWatch>,
+    last: Option<Instant>,
+    maintenance: Option<Instant>,
+    logins: BTreeSet<(u32, String)>,
+    uids: BTreeSet<u32>,
+    watch_error_logged: bool,
 }
 pub struct SessionCore {
     pub(crate) config: Config,
-    pub(crate) completions: Mutex<std::collections::HashMap<String, Arc<CloseCompletion>>>,
     pub(crate) children: Mutex<Vec<Child>>,
     signals: tokio::sync::mpsc::Sender<Signal>,
+    observation: Mutex<Observation>,
+    runtime_parent: PathBuf,
 }
 impl SessionCore {
     pub fn new(config: Config) -> Result<Self> {
@@ -117,53 +104,52 @@ impl SessionCore {
             .map_err(|e| Error::Configuration(e.to_string()))?;
         Ok(Self {
             config,
-            completions: Mutex::new(std::collections::HashMap::new()),
             children: Mutex::new(Vec::new()),
             signals,
+            observation: Mutex::default(),
+            runtime_parent: USER_RUNTIME_PARENT.into(),
         })
     }
     pub fn config(&self) -> &Config {
         &self.config
     }
-    pub(crate) fn domain(&self) -> Result<Option<Domain>> {
+    fn domain(&self) -> Result<Option<Domain>> {
         match Domain::open(&self.config.cgroup_root, "sessiond") {
             Ok(domain) => Ok(Some(domain)),
             Err(lib_scoped::Error::DomainNotFound(_)) => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
-    pub fn list_sessions(&self) -> Result<Vec<inventory::Session>> {
-        match self.domain()? {
-            Some(domain) => inventory::list(&domain),
-            None => Ok(Vec::new()),
-        }
-    }
-    fn public_inventory(&self) -> Inventory {
+    fn inventory(&self) -> Inventory {
         Inventory::new(&self.config.cgroup_root)
     }
-    #[cfg(test)]
-    fn list_infos(&self) -> Result<Vec<SessionInfo>> {
-        self.public_inventory()
-            .sessions()?
-            .into_iter()
-            .map(|row| self.info(&row.sid, row.uid))
-            .collect()
-    }
-    pub fn find_session(&self, sid: &str) -> Result<Option<inventory::SessionIdentity>> {
-        inventory::validate_session_id(sid)?;
-        match self.domain()? {
-            Some(domain) => inventory::find(&domain, sid),
-            None => Ok(None),
+    fn info(&self, row: SessionRecord) -> SessionInfo {
+        SessionInfo {
+            sid: row.sid,
+            uid: row.uid,
+            runtime_dir: format!("{USER_RUNTIME_PARENT}/{}", row.uid),
         }
     }
-    pub fn session_for_process(&self, pid: u32) -> Result<Option<inventory::SessionIdentity>> {
-        let Some(domain) = self.domain()? else {
-            return Ok(None);
-        };
-        Ok(domain
-            .scope_of(pid)?
-            .as_ref()
-            .and_then(inventory::enclosing_session))
+    fn record(&self, sid: &str) -> Result<SessionRecord> {
+        self.inventory()
+            .session(sid)?
+            .ok_or_else(|| failure(ErrorCode::SessionNotFound, "session is not publicly valid"))
+    }
+    pub fn get_session(&self, sid: &str) -> Result<SessionInfo> {
+        Ok(self.info(self.record(sid)?))
+    }
+    pub fn get_attrs(&self, sid: &str) -> Result<Attributes> {
+        Ok(self.record(sid)?.attributes)
+    }
+    pub fn get_master(&self, sid: &str) -> Result<(u32, u64)> {
+        let record = self.record(sid)?;
+        let master = self.inventory().live_master(&record)?.ok_or_else(|| {
+            failure(
+                ErrorCode::MasterNotRecorded,
+                "session has no live recorded master",
+            )
+        })?;
+        Ok((master.pid, master.start_time))
     }
     fn process_for_lookup(pid: u32, start_time: u64) -> Result<ProcessHandle> {
         if pid == 0 || pid > i32::MAX as u32 {
@@ -185,343 +171,272 @@ impl SessionCore {
         Ok(process)
     }
     pub fn owner_uid_by_pid(&self, pid: u32, start_time: u64) -> Result<u32> {
-        let process = Self::process_for_lookup(pid, start_time)?;
-        self.public_inventory()
-            .managed_owner_of(&process)?
+        self.inventory()
+            .managed_owner_of(&Self::process_for_lookup(pid, start_time)?)?
             .ok_or_else(|| failure(ErrorCode::NoSession, "process is outside managed scopes"))
     }
     pub fn session_by_pid(&self, pid: u32, start_time: u64) -> Result<SessionInfo> {
-        let process = Self::process_for_lookup(pid, start_time)?;
-        let record = self
-            .public_inventory()
-            .session_of(&process)?
-            .ok_or_else(|| failure(ErrorCode::NoSession, "process is outside a public session"))?;
-        self.info(&record.sid, record.uid)
+        self.inventory()
+            .session_of(&Self::process_for_lookup(pid, start_time)?)?
+            .map(|row| self.info(row))
+            .ok_or_else(|| failure(ErrorCode::NoSession, "process is outside a public session"))
     }
-    /// Private caller resolution deliberately includes unready/hidden scopes.
-    pub fn caller_scope(&self, caller: &crate::auth::Caller) -> Result<(SessionInfo, ScopeHandle)> {
-        caller.validate()?;
-        let row = self
-            .session_for_process(caller.pid())?
-            .ok_or_else(|| failure(ErrorCode::NoSession, "caller is outside a session"))?;
-        let (_, current, pinned) = self.session_scope(&row.id)?;
-        caller.validate()?;
-        if current != row || self.session_for_process(caller.pid())?.as_ref() != Some(&row) {
-            return Err(failure(
-                ErrorCode::ProcessChanged,
-                "caller membership changed",
-            ));
+    fn has_login(&self, uid: u32) -> Result<bool> {
+        Ok(!self.inventory().sessions_for_uid(uid)?.is_empty())
+    }
+    fn parent(&self, create: bool) -> Result<Option<Parent>> {
+        match Parent::lock(&self.runtime_parent, create) {
+            Ok(parent) => Ok(Some(parent)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !create => Ok(None),
+            Err(e) => Err(Error::io("open shared runtime parent", e)),
         }
-        Ok((self.info(&row.id, row.uid)?, pinned))
     }
-    fn public_snapshot(&self, sid: &str) -> Result<SessionRecord> {
-        self.public_inventory()
-            .session(sid)?
-            .ok_or_else(|| failure(ErrorCode::SessionNotFound, "session is not publicly valid"))
-    }
-    pub fn get_session(&self, sid: &str) -> Result<SessionInfo> {
-        self.info(sid, self.public_snapshot(sid)?.uid)
-    }
-    pub(crate) fn info(&self, sid: &str, uid: u32) -> Result<SessionInfo> {
-        let runtime_dir = self
-            .config
-            .runtime_parent
-            .join(uid.to_string())
-            .into_os_string()
-            .into_string()
-            .map_err(|_| failure(ErrorCode::BackendError, "runtime path is not UTF-8"))?;
-        Ok(SessionInfo {
-            sid: sid.to_owned(),
-            uid,
-            runtime_dir,
+    fn shared(&self, uid: u32) -> Result<Option<Instance>> {
+        self.parent(false)?.map_or(Ok(None), |parent| {
+            parent
+                .inspect(Runtime::User(uid))
+                .map_err(|e| Error::io("inspect shared runtime", e))
         })
     }
-    pub fn session_scope(
-        &self,
-        sid: &str,
-    ) -> Result<(Domain, inventory::SessionIdentity, lib_scoped::ScopeHandle)> {
-        let row = self
-            .find_session(sid)?
-            .ok_or_else(|| failure(ErrorCode::SessionNotFound, "session not found"))?;
-        let domain = self
-            .domain()?
-            .ok_or_else(|| failure(ErrorCode::SessionNotFound, "session domain disappeared"))?;
-        let id = well_known::sessiond_user_session(row.uid, sid).expect("validated SID");
-        let pinned = domain.pin_scope(&id).map_err(session_lookup_error)?;
-        Ok((domain, row, pinned))
-    }
-    pub fn get_master(&self, sid: &str) -> Result<(u32, u64)> {
-        let record = self.public_snapshot(sid)?;
-        let master = self
-            .public_inventory()
-            .live_master(&record)?
-            .ok_or_else(|| {
-                failure(
-                    ErrorCode::MasterNotRecorded,
-                    "session has no live recorded master",
-                )
-            })?;
-        Ok((master.pid, master.start_time))
-    }
-    pub fn get_attrs(&self, sid: &str) -> Result<Attributes> {
-        Ok(self.public_snapshot(sid)?.attributes)
-    }
-    pub fn update_attrs(
-        &self,
-        pinned: ScopeHandle,
-        set: Attributes,
-        remove: Vec<String>,
-    ) -> Result<()> {
-        let reserved = |key: &str| matches!(key, "ready" | CREATED_ATTRIBUTE);
-        if set.keys().chain(&remove).any(|name| reserved(name)) {
-            return Err(failure(
-                ErrorCode::InvalidArgument,
-                "reserved session attribute",
-            ));
+    pub(crate) fn ensure_user_resources(&self, uid: u32) -> Result<()> {
+        if uid == u32::MAX {
+            return Err(failure(ErrorCode::InvalidArgument, "invalid UID"));
         }
-        let domain = self
-            .domain()?
-            .ok_or_else(|| failure(ErrorCode::SessionNotFound, "session domain removed"))?;
-        if domain.scope_identity(pinned.id())? != Some(pinned.identity()) {
-            return Err(failure(
-                ErrorCode::SessionNotFound,
-                "session generation removed",
-            ));
-        }
-        lib_scoped::validate_attributes(&set)
-            .map_err(|e| failure(ErrorCode::InvalidArgument, e.to_string()))?;
-        if remove.len() > lib_scoped::MAX_ATTRIBUTES
-            || remove.iter().any(|name| {
-                name.is_empty()
-                    || name.len() > lib_scoped::MAX_ATTRIBUTE_NAME_BYTES
-                    || name.contains('\0')
-                    || set.contains_key(name)
-            })
-        {
-            return Err(failure(
-                ErrorCode::InvalidArgument,
-                "invalid or overlapping attribute patch keys",
-            ));
-        }
-        let mut map = pinned.get_attributes()?;
-        if map.get("ready").map(String::as_str) == Some("1") {
-            return Err(failure(
-                ErrorCode::InvalidArgument,
-                "published session attributes are immutable",
-            ));
-        }
-        for name in remove {
-            map.remove(&name);
-        }
-        map.extend(set);
-        let mut reserved = map.clone();
-        reserved.insert("ready".into(), "1".into());
-        lib_scoped::validate_attributes(&reserved)
-            .map_err(|e| failure(ErrorCode::LimitExceeded, e.to_string()))?;
-        pinned.replace_attributes(&map)?;
-        Ok(())
-    }
-    pub fn ready(
-        &self,
-        caller: crate::auth::Caller,
-        expected: SessionInfo,
-        expected_scope: ScopeHandle,
-    ) -> Result<SessionInfo> {
-        caller.validate()?;
-        let (initial, _) = self.caller_scope(&caller)?;
-        if initial.sid != expected.sid || initial.uid != expected.uid {
-            return Err(failure(
-                ErrorCode::ProcessChanged,
-                "caller changed UID/session before lane acquisition",
-            ));
-        }
-        let (domain, session, pinned) = self.session_scope(&initial.sid)?;
-        if pinned.identity() != expected_scope.identity() {
-            return Err(failure(
-                ErrorCode::ProcessChanged,
-                "session generation changed before lane acquisition",
-            ));
-        }
-        caller.validate()?;
-        let current = self.session_for_process(caller.pid())?;
-        if current.as_ref() != Some(&session) {
-            return Err(failure(
-                ErrorCode::ProcessChanged,
-                "caller membership changed",
-            ));
-        }
-        let expected_master = match domain.target_status(pinned.id(), &master())? {
-            TargetStatus::Running(identity) => identity,
-            _ => {
-                return Err(failure(
-                    ErrorCode::NotReady,
-                    "session has no live recorded master",
-                ));
+        let login_required = || -> Result<()> {
+            if !self.has_login(uid)? {
+                return Err(failure(ErrorCode::NoSession, "UID has no valid login"));
             }
+            Ok(())
         };
-        caller.validate()?;
-        if domain.scope_identity(pinned.id())? != Some(pinned.identity()) {
-            return Err(failure(
-                ErrorCode::NoSession,
-                "session removed during readiness",
-            ));
-        }
-        let gid = startup::lookup_gid(&self.config, session.uid)?;
-        let runtime = runtime::ensure(&self.config.runtime_parent, session.uid, gid)?;
-        for warning in startup::ensure_manager(self, &domain, session.uid, &runtime)? {
-            tracing::warn!(%warning, "manager readiness warning");
-        }
-        let info = self.info(&session.id, session.uid)?;
-        let mut attrs = pinned.get_attributes()?;
-        let already_published = attrs.insert("ready".into(), "1".into()).as_deref() == Some("1");
-        caller.validate()?;
-        if domain.scope_identity(pinned.id())? != Some(pinned.identity())
-            || self.session_for_process(caller.pid())?.as_ref() != Some(&session)
-        {
-            return Err(failure(
-                ErrorCode::ProcessChanged,
-                "caller/session changed during readiness",
-            ));
-        }
-        if !matches!(
-            domain.target_status(pinned.id(), &master())?,
-            TargetStatus::Running(identity) if identity == expected_master
-        ) {
-            return Err(failure(
-                ErrorCode::NotReady,
-                "session master exited during readiness",
-            ));
-        }
-        // The marker is the final fallible initialization step; never undo it
-        // for reply/signal loss or a later ordinary process-exit race.
-        if !already_published {
-            pinned.replace_attributes(&attrs)?;
-            self.emit(Signal::New {
-                sid: session.id,
-                uid: session.uid,
-            });
-        }
-        Ok(info)
+        login_required()?;
+        let gid = startup::lookup_gid(&self.config, uid)?;
+        login_required()?;
+        self.parent(true)?
+            .expect("requested creation")
+            .ensure_user(uid, gid)
+            .map_err(|e| Error::io("acquire shared runtime", e))?;
+        login_required()
     }
-    pub fn close_tree(&self, sid: &str, expected: Option<ScopeIdentity>) -> Result<()> {
-        let result = self.close_tree_inner(sid, expected);
-        if let Some(completion) = self
-            .completions
-            .lock()
-            .expect("close registry poisoned")
-            .get(sid)
-            && expected == Some(completion.generation)
-        {
-            completion.result.send_replace(Some(
-                result.as_ref().map(|_| ()).map_err(|error| error.public()),
-            ));
+    /// Runs in an exclusive UID resource lane, never concurrently with that
+    /// UID's manager transition. Returns a request for independent startup.
+    pub(crate) fn reconcile(&self, uid: u32) -> Result<bool> {
+        let domain = self.domain()?;
+        let valid = self.has_login(uid)?;
+        if valid {
+            self.ensure_user_resources(uid)?;
         }
-        result
-    }
-    fn close_tree_inner(&self, sid: &str, expected: Option<ScopeIdentity>) -> Result<()> {
-        let Some(row) = self.find_session(sid)? else {
-            return Ok(());
-        };
-        let Some(domain) = self.domain()? else {
-            return Ok(());
-        };
-        let root = well_known::sessiond_user_session(row.uid, sid).expect("validated SID");
-        if let Some(expected) = expected
-            && domain.scope_identity(&root)? != Some(expected)
-        {
-            return Ok(());
-        }
-        let was_ready = domain
-            .pin_scope(&root)?
-            .get_attributes()?
-            .get("ready")
-            .map(String::as_str)
-            == Some("1");
-        for warning in shutdown::shutdown(&domain, &root, &master(), &self.config.session.shutdown)?
-        {
-            tracing::warn!(%warning, sid, "session teardown warning");
-        }
-        if was_ready {
-            self.emit(Signal::Removed {
-                sid: sid.to_owned(),
-                uid: row.uid,
-            });
-        }
-        Ok(())
-    }
-    pub fn uids(&self) -> Result<Vec<u32>> {
-        match self.domain()? {
-            Some(domain) => Ok(inventory::user_roots(&domain)?
-                .into_iter()
-                .map(|(uid, _)| uid)
-                .collect()),
-            None => Ok(Vec::new()),
-        }
-    }
-    fn has_valid_sessions(&self, uid: u32) -> Result<bool> {
-        Ok(!self.public_inventory().sessions_for_uid(uid)?.is_empty())
-    }
-    pub fn reconcile(&self, uid: u32) -> Result<()> {
-        let Some(domain) = self.domain()? else {
-            return Ok(());
-        };
-        for root in inventory::session_roots(&domain, uid)? {
-            let sid = root.segments().next_back().expect("scope segment");
-            if inventory::validate_session_id(sid).is_err() {
-                continue;
+        if valid || self.config.linger {
+            if uid < self.config.user_service_manager.min_uid {
+                return Ok(false);
             }
-            let pinned = match domain.pin_scope(&root) {
-                Ok(pinned) => pinned,
-                Err(e) if e.is_not_found() => continue,
-                Err(e) => return Err(e.into()),
+            let (Some(domain), Some(runtime)) = (
+                domain,
+                self.shared(uid)?.filter(|instance| instance.is_mounted()),
+            ) else {
+                return Ok(false);
             };
-            match domain.target_status(&root, &master())? {
-                TargetStatus::Running(_) => {}
-                TargetStatus::Exited(_) => self.close_tree(sid, Some(pinned.identity()))?,
-                TargetStatus::Untracked => {
-                    let modified = pinned.modified_at()?;
-                    if initializer_expired(modified, SystemTime::now())?
-                        && domain.scope_identity(&root)? == Some(pinned.identity())
-                        && domain.read_target_identity(&root, &master())?.is_none()
-                        && pinned.modified_at()? == modified
-                    {
-                        self.close_tree(sid, Some(pinned.identity()))?;
-                    }
+            return Ok(!self.manager_ready(&domain, uid, runtime)?);
+        }
+        let old = self.shared(uid);
+        if let Some(domain) = &domain {
+            self.stop_manager(domain, uid)?;
+        }
+        if self.has_login(uid)? {
+            return Ok(false);
+        }
+        if let Some(instance) = old?
+            && let Some(parent) = self.parent(false)?
+        {
+            if self.has_login(uid)? {
+                return Ok(false);
+            }
+            parent
+                .remove(Runtime::User(uid), instance)
+                .map_err(|e| Error::io("remove shared runtime", e))?;
+        }
+        if let Some(domain) = domain {
+            for id in [
+                well_known::sessiond_user_session_root(uid),
+                well_known::sessiond_user_root(uid),
+            ] {
+                // Kernel rmdir protects a concurrently allocated session.
+                if let Err(e) = domain.remove_scope(&id)
+                    && !e.is_busy()
+                {
+                    return Err(e.into());
                 }
             }
         }
-        if self.config.linger || self.has_valid_sessions(uid)? {
-            return Ok(());
+        Ok(false)
+    }
+    const MANAGER: &'static str = "sessiond.manager";
+    const GENERATION: &'static str = "sessiond.manager.runtime";
+    fn manager_scope(&self, domain: &Domain, uid: u32) -> Result<Option<ScopeHandle>> {
+        let id = well_known::sessiond_user_service(uid);
+        let scope = match domain.pin_scope(&id) {
+            Ok(scope) => scope,
+            Err(e) if e.is_not_found() => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if scope.get_attribute(Self::MANAGER)?.as_deref() != Some("1") {
+            return Err(Error::incomplete(&id, "unrecognized manager scope"));
         }
-        let service = well_known::sessiond_user_service(uid);
-        for warning in shutdown::shutdown(
-            &domain,
-            &service,
-            &master(),
-            &self.config.user_service_manager.shutdown,
-        )? {
-            tracing::warn!(%warning, uid, "manager cleanup warning");
-        }
-        if self.has_valid_sessions(uid)? {
-            return Ok(());
-        }
-        // Any runtime error exits BEFORE final UID pruning, preserving discovery.
-        runtime::remove(&self.config.runtime_parent, uid)?;
-        // Invalid roots do not retain shared resources, but their ancestors
-        // cannot be pruned while any physical session scope remains.
-        if !inventory::session_roots(&domain, uid)?.is_empty() {
-            return Ok(());
-        }
-        for root in [
-            well_known::sessiond_user_session_root(uid),
-            well_known::sessiond_user_root(uid),
-        ] {
-            domain.remove_scope(&root)?;
+        Ok(Some(scope))
+    }
+    fn manager_ready(&self, domain: &Domain, uid: u32, runtime: Instance) -> Result<bool> {
+        let Some(scope) = self.manager_scope(domain, uid)? else {
+            return Ok(false);
+        };
+        Ok(
+            scope.get_attribute(Self::GENERATION)?.as_deref()
+                == Some(runtime.generation().as_str())
+                && matches!(scope.target_status(&master())?, TargetStatus::Running(_))
+                && domain.target_exists(scope.id(), &master())?,
+        )
+    }
+    fn stop_manager(&self, domain: &Domain, uid: u32) -> Result<()> {
+        if let Some(scope) = self.manager_scope(domain, uid)? {
+            for warning in shutdown::shutdown(
+                domain,
+                scope.id(),
+                &master(),
+                &self.config.user_service_manager.shutdown,
+            )? {
+                tracing::warn!(%warning, uid, "manager cleanup warning");
+            }
         }
         Ok(())
     }
-    fn emit(&self, event: Signal) {
-        if let Err(error) = self.signals.try_send(event) {
+    /// Independent, fixed-capacity manager lane. Shared acquisition can still
+    /// run, but this UID's resource teardown can't start until this returns.
+    pub(crate) fn start_manager(&self, uid: u32) -> Result<()> {
+        if uid < self.config.user_service_manager.min_uid {
+            return Ok(());
+        }
+        let Some(domain) = self.domain()? else {
+            return Ok(());
+        };
+        let Some(runtime) = self.shared(uid)?.filter(|instance| instance.is_mounted()) else {
+            return Ok(());
+        };
+        let eligible = || -> Result<bool> {
+            Ok((self.config.linger || self.has_login(uid)?) && self.shared(uid)? == Some(runtime))
+        };
+        if !eligible()? || self.manager_ready(&domain, uid, runtime)? {
+            return Ok(());
+        }
+        self.stop_manager(&domain, uid)?;
+        if !eligible()? {
+            return Ok(());
+        }
+        let id = well_known::sessiond_user_service(uid);
+        domain.create_scope(&id)?;
+        let scope = domain.pin_scope(&id)?;
+        let mut attrs = Attributes::from([(Self::MANAGER.into(), "1".into())]);
+        if let Err(error) = scope.replace_attributes(&attrs) {
+            let _ = scope.remove();
+            return Err(error.into());
+        }
+        let result = startup::launch(
+            self,
+            &scope,
+            uid,
+            &self.runtime_parent.join(uid.to_string()),
+            eligible,
+        )
+        .and_then(|()| {
+            attrs.insert(Self::GENERATION.into(), runtime.generation());
+            scope.replace_attributes(&attrs)?;
+            Ok(())
+        });
+        if let Err(error) = result {
+            self.stop_manager(&domain, uid).map_err(|cleanup| {
+                Error::Startup(format!("{error}; failed-start cleanup: {cleanup}"))
+            })?;
+            return Err(error);
+        }
+        Ok(())
+    }
+    pub(crate) fn observe(&self) -> Result<BTreeSet<u32>> {
+        let mut state = self.observation.lock().expect("observation poisoned");
+        let now = Instant::now();
+        let periodic = state
+            .last
+            .is_none_or(|last| now - last >= Duration::from_secs(1));
+        let watch = (|| -> std::result::Result<bool, lib_scoped::Error> {
+            if state.watch.is_none() {
+                state.watch = Some(SessionTreeWatch::new()?);
+            }
+            let watch = state.watch.as_mut().expect("watch initialized");
+            let changed = watch.changed()?;
+            if periodic || changed {
+                watch.arm(&self.config.cgroup_root)?;
+            }
+            Ok(changed)
+        })();
+        if let Err(error) = &watch {
+            if !state.watch_error_logged {
+                tracing::warn!(%error, "scope watch incomplete; using periodic snapshots");
+            }
+            state.watch_error_logged = true;
+        } else {
+            state.watch_error_logged = false;
+        }
+        if !periodic && !watch.unwrap_or(false) {
+            return Ok(BTreeSet::new());
+        }
+        state.last = Some(now);
+        let inventory = self.inventory();
+        let logins: BTreeSet<_> = inventory
+            .sessions()?
+            .into_iter()
+            .map(|row| (row.uid, row.sid))
+            .collect();
+        let mut uids: BTreeSet<_> = inventory.managed_uids()?.into_iter().collect();
+        if let Some(parent) = self.parent(false)? {
+            for name in parent
+                .entries()
+                .map_err(|e| Error::io("list shared runtime root", e))?
+            {
+                if let Ok(uid) = name.parse::<u32>()
+                    && uid != u32::MAX
+                    && uid.to_string() == name
+                    && parent
+                        .inspect(Runtime::User(uid))
+                        .is_ok_and(|entry| entry.is_some())
+                {
+                    uids.insert(uid);
+                }
+            }
+        }
+        let mut dirty: BTreeSet<_> = uids.symmetric_difference(&state.uids).copied().collect();
+        if state
+            .maintenance
+            .is_none_or(|last| now - last >= Duration::from_secs(10))
+        {
+            dirty.extend(&uids);
+            state.maintenance = Some(now);
+        }
+        for (uid, sid) in state.logins.difference(&logins) {
+            dirty.insert(*uid);
+            self.emit(Signal::Removed {
+                sid: sid.clone(),
+                uid: *uid,
+            });
+        }
+        for (uid, sid) in logins.difference(&state.logins) {
+            dirty.insert(*uid);
+            self.emit(Signal::New {
+                sid: sid.clone(),
+                uid: *uid,
+            });
+        }
+        state.logins = logins;
+        state.uids = uids;
+        Ok(dirty)
+    }
+    fn emit(&self, signal: Signal) {
+        if let Err(error) = self.signals.try_send(signal) {
             tracing::warn!(%error, "best-effort lifecycle hint dropped");
         }
     }
@@ -539,3 +454,7 @@ impl SessionCore {
             });
     }
 }
+
+#[cfg(test)]
+#[path = "core_tests.rs"]
+mod tests;

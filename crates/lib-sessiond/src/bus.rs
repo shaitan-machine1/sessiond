@@ -153,21 +153,8 @@ impl Client {
     pub fn get_session_attribute(&self, sid: &str, name: &str) -> Result<Option<String>> {
         Ok(self.get_session_attrs(sid)?.remove(name))
     }
-    pub fn ensure_session_ready(&self) -> Result<SessionInfo> {
-        let (row,) = self.rpc("EnsureSessionReady", ())?;
-        Ok(info(row))
-    }
-    pub fn update_session_attrs(
-        &self,
-        sid: &str,
-        set: &Attributes,
-        remove: &[String],
-    ) -> Result<()> {
-        validate_session_id(sid)?;
-        self.rpc("UpdateSessionAttrs", (sid, set, remove))
-    }
-    pub fn schedule_close_session(&self) -> Result<()> {
-        self.rpc("ScheduleCloseSession", ())
+    pub fn ensure_user_resources(&self, uid: u32) -> Result<()> {
+        self.rpc("EnsureUserResources", (uid,))
     }
     pub fn verify_owner(&self) -> Result<()> {
         self.valid()?;
@@ -210,10 +197,6 @@ impl Client {
         }
         self.buffered.set(true);
         Ok(true)
-    }
-    pub fn close_session(&self, sid: &str) -> Result<()> {
-        validate_session_id(sid)?;
-        self.rpc("CloseSession", (sid,))
     }
     pub fn subscribe(&mut self) -> Result<()> {
         self.valid()?;

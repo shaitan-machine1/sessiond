@@ -22,8 +22,9 @@ int main(int argc, char **argv) {
     assert(client == NULL && error); sessiond_error_free(error); error = NULL;
     sessiond_session *session = (void *)1;
     /* Never try a valid local open on a host's default containment root. */
-    assert(sessiond_open_session(0, "relative", &session, &error) != 0);
-    assert(session == NULL && error); sessiond_error_free(error); error = NULL;
+    sessiond_opened_session *handle = (void *)1;
+    assert(sessiond_open_local_session(0, 0, "relative", &handle, &session, &error) != 0);
+    assert(session == NULL && handle == NULL && error); sessiond_error_free(error); error = NULL;
     if (argc > 1) {
         ok(sessiond_client_new(argv[1], 2000, &client, &error), &error);
         ok(sessiond_subscribe(client, &error), &error);
@@ -36,25 +37,14 @@ int main(int argc, char **argv) {
             sessiond_attributes *attrs = NULL;
             assert(sessiond_get_session_attrs(client, argv[2], &attrs, &error) == SESSIOND_SESSION_NOT_FOUND);
             assert(attrs == NULL); sessiond_error_free(error); error = NULL;
-            sessiond_attribute set[] = {{"ready", "1"}};
-            assert(sessiond_update_session_attrs(client, argv[2], set, 1, NULL, 0, &error) == SESSIOND_INVALID_ARGUMENT);
-            sessiond_error_free(error); error = NULL;
         }
         assert(sessiond_get_session_by_pid(client, (uint32_t)getpid(), start + 1, &session, &error) == SESSIOND_PROCESS_CHANGED);
         assert(session == NULL); sessiond_error_free(error); error = NULL;
         assert(sessiond_get_session_by_pid(client, (uint32_t)getpid(), start, &session, &error) == SESSIOND_NO_SESSION);
         sessiond_error_free(error); error = NULL;
-        /* Credential ProcessFD is required; no session is ever allocated here. */
-        uint32_t code = sessiond_ensure_session_ready(client, &session, &error);
-        assert(code == SESSIOND_NO_SESSION || code == SESSIOND_READINESS_FAILED);
+        uint32_t code = sessiond_ensure_user_resources(client, (uint32_t)getuid(), &error);
+        assert(code == SESSIOND_NO_SESSION);
         sessiond_error_free(error); error = NULL;
-        const char *absent = "f123456789abcdef0123456789abcdef";
-        code = sessiond_schedule_close_session(client, &error);
-        assert(code == SESSIOND_NO_SESSION || code == SESSIOND_READINESS_FAILED);
-        sessiond_error_free(error); error = NULL;
-        code = sessiond_close_session(client, absent, &error);
-        assert(code == 0 || code == SESSIOND_READINESS_FAILED);
-        if (code) { sessiond_error_free(error); error = NULL; }
         sessiond_event *event = NULL;
         ok(sessiond_next_event(client, 0, &event, &error), &error);
         assert(event == NULL); /* local inventory/startup/attributes emit no hints */

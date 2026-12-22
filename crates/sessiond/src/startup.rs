@@ -1,7 +1,7 @@
 use crate::{
-    Error, Result, SessionCore, config::Config, core::master, shutdown, worker_protocol as protocol,
+    Error, Result, SessionCore, config::Config, core::master, worker_protocol as protocol,
 };
-use lib_scoped::{Domain, ScopeId, TargetStatus, well_known};
+use lib_scoped::ScopeHandle;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
@@ -70,55 +70,16 @@ pub(crate) fn lookup_gid(config: &Config, uid: u32) -> Result<u32> {
         }
     }
 }
-pub(crate) fn ensure_manager(
+pub(crate) fn launch(
     core: &SessionCore,
-    domain: &Domain,
+    pinned: &ScopeHandle,
     uid: u32,
     runtime: &Path,
-) -> Result<Vec<String>> {
-    if uid < core.config.user_service_manager.min_uid {
-        return Ok(Vec::new());
-    }
-    let service = well_known::sessiond_user_service(uid);
-    if matches!(
-        domain.target_status(&service, &master())?,
-        TargetStatus::Running(_)
-    ) {
-        return Ok(Vec::new());
-    }
-    let warnings = shutdown::shutdown(
-        domain,
-        &service,
-        &master(),
-        &core.config.user_service_manager.shutdown,
-    )?;
-    domain.create_scope(&service)?;
-    if let Err(startup) = launch(core, domain, &service, uid, runtime) {
-        return match shutdown::shutdown(
-            domain,
-            &service,
-            &master(),
-            &core.config.user_service_manager.shutdown,
-        ) {
-            Ok(_) => Err(startup),
-            Err(cleanup) => Err(Error::Startup(format!(
-                "{startup}; failed-start cleanup incomplete: {cleanup}"
-            ))),
-        };
-    }
-    Ok(warnings)
-}
-fn launch(
-    core: &SessionCore,
-    domain: &Domain,
-    service: &ScopeId,
-    uid: u32,
-    runtime: &Path,
+    eligible: impl Fn() -> Result<bool>,
 ) -> Result<()> {
     let deadline = Instant::now()
         .checked_add(core.config.user_service_manager.ready_timeout)
         .ok_or_else(|| Error::Startup("manager deadline overflow".into()))?;
-    let pinned = domain.pin_scope(service)?;
     let (mut parent, child_socket) =
         UnixStream::pair().map_err(|e| Error::io("create worker socket", e))?;
     parent
@@ -161,10 +122,15 @@ fn launch(
         }
         pinned.move_process(child.id())?;
         pinned.assign_target(&master(), child.id())?;
+        if !eligible()? {
+            return Err(Error::Startup(
+                "manager no longer eligible before PAM".into(),
+            ));
+        }
         parent
             .write_all(&[protocol::START])
             .map_err(|e| Error::io("authorize private PAM startup", e))?;
-        let message = read_message(&mut parent, deadline)?;
+        let message = read_message(&mut parent, deadline, &eligible)?;
         if message != protocol::READY {
             return Err(Error::Startup(format!("manager worker: {message}")));
         }
@@ -174,6 +140,11 @@ fn launch(
             .is_some()
         {
             return Err(Error::Startup("worker exited at readiness".into()));
+        }
+        if !eligible()? {
+            return Err(Error::Startup(
+                "manager no longer eligible at readiness".into(),
+            ));
         }
         Ok(())
     })();
@@ -186,9 +157,22 @@ fn launch(
         .push(child);
     result
 }
-fn read_message(stream: &mut UnixStream, deadline: Instant) -> Result<String> {
+fn read_message(
+    stream: &mut UnixStream,
+    deadline: Instant,
+    eligible: impl Fn() -> Result<bool>,
+) -> Result<String> {
     let mut message = Vec::new();
+    let mut recheck = Instant::now();
     loop {
+        if Instant::now() >= recheck {
+            if !eligible()? {
+                return Err(Error::Startup(
+                    "manager no longer eligible while starting".into(),
+                ));
+            }
+            recheck = Instant::now() + Duration::from_millis(100);
+        }
         let mut byte = [0];
         match stream.read(&mut byte) {
             Ok(0) => return Err(Error::Startup("worker EOF before readiness".into())),
@@ -217,30 +201,16 @@ fn read_message(stream: &mut UnixStream, deadline: Instant) -> Result<String> {
 mod tests {
     use super::*;
     #[test]
-    fn below_threshold_never_inspects_a_manager_or_requires_a_launcher() {
-        let root = tempfile::tempdir().unwrap();
-        let domain = Domain::create(root.path(), "sessiond").unwrap();
-        let core = SessionCore::new(Config {
-            cgroup_root: root.path().into(),
-            ..Config::default()
-        })
-        .unwrap();
-        assert!(
-            ensure_manager(&core, &domain, 999, &root.path().join("runtime"))
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            domain
-                .scope_identity(&well_known::sessiond_user_service(999))
-                .unwrap()
-                .is_none()
-        );
-    }
-    #[test]
     fn readiness_eof_is_not_success() {
         let (mut receiver, sender) = UnixStream::pair().unwrap();
         drop(sender);
-        assert!(read_message(&mut receiver, Instant::now() + Duration::from_secs(1)).is_err());
+        assert!(
+            read_message(
+                &mut receiver,
+                Instant::now() + Duration::from_secs(1),
+                || Ok(true)
+            )
+            .is_err()
+        );
     }
 }

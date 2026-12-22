@@ -28,21 +28,6 @@ impl Default for ShutdownConfig {
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct SessionConfig {
-    #[serde(deserialize_with = "duration")]
-    pub close_grace: Duration,
-    pub shutdown: ShutdownConfig,
-}
-impl Default for SessionConfig {
-    fn default() -> Self {
-        Self {
-            close_grace: Duration::from_secs(10),
-            shutdown: ShutdownConfig::default(),
-        }
-    }
-}
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
 pub struct ManagerConfig {
     pub min_uid: u32,
     pub shutdown: ShutdownConfig,
@@ -68,19 +53,15 @@ impl Default for ManagerConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    pub session: SessionConfig,
     pub user_service_manager: ManagerConfig,
     pub cgroup_root: PathBuf,
-    pub runtime_parent: PathBuf,
     pub linger: bool,
 }
 impl Default for Config {
     fn default() -> Self {
         Self {
-            session: SessionConfig::default(),
             user_service_manager: ManagerConfig::default(),
             cgroup_root: "/sys/fs/cgroup".into(),
-            runtime_parent: "/run/user".into(),
             linger: false,
         }
     }
@@ -93,14 +74,6 @@ impl Config {
     }
     pub fn validate(&self) -> anyhow::Result<()> {
         for (name, value) in [
-            (
-                "session.shutdown.master_timeout",
-                self.session.shutdown.master_timeout,
-            ),
-            (
-                "session.shutdown.scope_timeout",
-                self.session.shutdown.scope_timeout,
-            ),
             (
                 "user_service_manager.shutdown.master_timeout",
                 self.user_service_manager.shutdown.master_timeout,
@@ -119,15 +92,8 @@ impl Config {
                 "{name} must be a finite nonzero duration"
             );
         }
-        anyhow::ensure!(
-            std::time::Instant::now()
-                .checked_add(self.session.close_grace)
-                .is_some(),
-            "close_grace deadline overflow"
-        );
         for (name, path) in [
             ("cgroup_root", &self.cgroup_root),
-            ("runtime_parent", &self.runtime_parent),
             ("launcher", &self.user_service_manager.launcher),
         ] {
             anyhow::ensure!(path.is_absolute(), "{name} must be absolute");
@@ -151,13 +117,16 @@ mod tests {
         let config: Config = toml::from_str("").unwrap();
         config.validate().unwrap();
         assert_eq!(config.user_service_manager.min_uid, 1000);
-        assert_eq!(config.session.close_grace, Duration::from_secs(10));
-        let config: Config = toml::from_str("[session]\nclose_grace = '0s'\n[session.shutdown]\nmode = 'master'\nmaster_timeout = '2s'\n[user_service_manager]\nmin_uid = 0").unwrap();
+        let config: Config = toml::from_str("[user_service_manager]\nmin_uid = 0\n[user_service_manager.shutdown]\nmode = 'master'\nmaster_timeout = '2s'").unwrap();
         config.validate().unwrap();
-        assert_eq!(config.session.close_grace, Duration::ZERO);
-        assert_eq!(config.session.shutdown.mode, ShutdownMode::Master);
+        assert_eq!(
+            config.user_service_manager.shutdown.mode,
+            ShutdownMode::Master
+        );
         for old in [
             "state_dir='/run/sessiond'",
+            "runtime_parent='/run/user'",
+            "[session]\nclose_grace='0s'",
             "[session.shutdown]\nmode='leader'",
             "[session.shutdown]\nleader_timeout='1s'",
             "[session]\nopen_timeout='1s'",

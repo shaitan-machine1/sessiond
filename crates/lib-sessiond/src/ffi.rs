@@ -1,7 +1,7 @@
 //! C ownership boundary. Ordinary failures return errors; unexpected panics abort.
 #![allow(clippy::missing_safety_doc)] // The installed header documents the shared pointer contract.
 use crate::{
-    Attributes, Error, ErrorCode, OpenOptions, Result, SessionInfo,
+    Error, ErrorCode, OpenOptions, OpenedSession, Result, SessionInfo,
     bus::{Bus, Client, Event},
 };
 use std::ffi::{CStr, CString, c_char};
@@ -145,18 +145,25 @@ pub unsafe extern "C" fn sessiond_client_free(value: *mut Client) {
     }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sessiond_open_session(
+pub unsafe extern "C" fn sessiond_open_local_session(
     uid: u32,
+    gid: u32,
     root: *const c_char,
+    handle: *mut *mut OpenedSession,
     result: *mut *mut CSession,
     error: *mut *mut CError,
 ) -> u32 {
     unsafe {
         finish(error, || {
-            if result.is_null() {
+            if !handle.is_null() {
+                *handle = ptr::null_mut();
+            }
+            if !result.is_null() {
+                *result = ptr::null_mut();
+            }
+            if handle.is_null() || result.is_null() {
                 return Err(Error::new(ErrorCode::InvalidArgument, "null result output"));
             }
-            *result = ptr::null_mut();
             let options = if root.is_null() {
                 OpenOptions::default()
             } else {
@@ -165,15 +172,16 @@ pub unsafe extern "C" fn sessiond_open_session(
                     ..OpenOptions::default()
                 }
             };
-            let opened = crate::open_session_with_options(uid, &options)?;
+            let opened = crate::open_session_with_options(uid, gid, &options)?;
             output(
                 result,
                 CSession {
-                    sid: string(opened.sid),
-                    uid: opened.uid,
-                    runtime_dir: ptr::null_mut(),
+                    sid: string(opened.sid().into()),
+                    uid: opened.uid(),
+                    runtime_dir: string(opened.runtime_dir().display().to_string()),
                 },
-            )
+            )?;
+            output(handle, opened)
         })
     }
 }
@@ -313,95 +321,34 @@ pub unsafe extern "C" fn sessiond_get_session_attrs(
     }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sessiond_ensure_session_ready(
+pub unsafe extern "C" fn sessiond_ensure_user_resources(
     value: *mut Client,
-    result: *mut *mut CSession,
+    uid: u32,
+    error: *mut *mut CError,
+) -> u32 {
+    unsafe { finish(error, || client(value)?.ensure_user_resources(uid)) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sessiond_close_local_session(
+    value: *mut OpenedSession,
     error: *mut *mut CError,
 ) -> u32 {
     unsafe {
         finish(error, || {
-            if result.is_null() {
-                return Err(Error::new(ErrorCode::InvalidArgument, "null result output"));
-            }
-            *result = ptr::null_mut();
-            output(result, session(client(value)?.ensure_session_ready()?))
+            crate::close_session(
+                value
+                    .as_mut()
+                    .ok_or_else(|| Error::new(ErrorCode::InvalidArgument, "null session handle"))?,
+            )
         })
     }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sessiond_update_session_attrs(
-    value: *mut Client,
-    sid: *const c_char,
-    set: *const CAttribute,
-    set_length: usize,
-    remove: *const *const c_char,
-    remove_length: usize,
-    error: *mut *mut CError,
-) -> u32 {
-    unsafe {
-        finish(error, || {
-            if set_length > 128 || remove_length > 128 {
-                return Err(Error::new(
-                    ErrorCode::LimitExceeded,
-                    "too many patch entries",
-                ));
-            }
-            if (set_length != 0 && set.is_null()) || (remove_length != 0 && remove.is_null()) {
-                return Err(Error::new(ErrorCode::InvalidArgument, "null patch entries"));
-            }
-            let entries = if set_length == 0 {
-                &[]
-            } else {
-                std::slice::from_raw_parts(set, set_length)
-            };
-            let removals = if remove_length == 0 {
-                &[]
-            } else {
-                std::slice::from_raw_parts(remove, remove_length)
-            };
-            let mut map = Attributes::new();
-            for entry in entries {
-                if map
-                    .insert(
-                        input(entry.name)?.to_owned(),
-                        input(entry.value)?.to_owned(),
-                    )
-                    .is_some()
-                {
-                    return Err(Error::new(
-                        ErrorCode::InvalidArgument,
-                        "duplicate patch key",
-                    ));
-                }
-            }
-            let names: Vec<String> = removals
-                .iter()
-                .map(|p| input(*p).map(str::to_owned))
-                .collect::<Result<_>>()?;
-            client(value)?.update_session_attrs(input(sid)?, &map, &names)
-        })
+pub unsafe extern "C" fn sessiond_opened_session_free(value: *mut OpenedSession) {
+    if !value.is_null() {
+        drop(unsafe { Box::from_raw(value) });
     }
 }
-macro_rules! close_call {
-    ($function:ident, $method:ident) => {
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $function(
-            value: *mut Client,
-            sid: *const c_char,
-            error: *mut *mut CError,
-        ) -> u32 {
-            unsafe { finish(error, || client(value)?.$method(input(sid)?)) }
-        }
-    };
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sessiond_schedule_close_session(
-    value: *mut Client,
-    error: *mut *mut CError,
-) -> u32 {
-    unsafe { finish(error, || client(value)?.schedule_close_session()) }
-}
-close_call!(sessiond_close_session, close_session);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sessiond_subscribe(value: *mut Client, error: *mut *mut CError) -> u32 {
     unsafe { finish(error, || client(value)?.subscribe()) }

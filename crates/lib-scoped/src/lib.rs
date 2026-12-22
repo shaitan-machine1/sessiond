@@ -20,7 +20,9 @@ pub use ids::*;
 pub use linux::{Domain, ScopeHandle, ScopeIdentity};
 pub use observer::{Event, EventKind, Observer, ObserverControl, ScopeWatch, TargetWatch, Watch};
 pub use process::{ProcessHandle, ProcessIdentity, read_start_time};
+mod tree_watch;
 use std::io;
+pub use tree_watch::SessionTreeWatch;
 
 /// Filesystem timestamp, seconds since the Unix epoch plus nanoseconds.
 /// Negative seconds are representable; no precision is discarded.
@@ -109,6 +111,10 @@ impl Error {
 
     pub fn is_not_found(&self) -> bool {
         matches!(self, Self::DomainNotFound(_)) || self.io_kind() == Some(io::ErrorKind::NotFound)
+    }
+
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Io { source, .. } if matches!(source.raw_os_error(), Some(libc::EBUSY | libc::ENOTEMPTY)))
     }
 
     pub fn is_already_exists(&self) -> bool {

@@ -16,7 +16,7 @@ pub struct SessionRecord {
     pub uid: u32,
     pub attributes: Attributes,
     /// Recorded identity, not proof that this process is still running.
-    pub master: ProcessIdentity,
+    pub master: Option<ProcessIdentity>,
 }
 
 #[derive(Debug, Clone)]
@@ -98,7 +98,9 @@ impl Inventory {
         let scope =
             well_known::sessiond_user_session(record.uid, &record.sid).expect("validated SID");
         match domain.target_status(&scope, &master())? {
-            TargetStatus::Running(identity) if identity == record.master => Ok(Some(identity)),
+            TargetStatus::Running(identity) if Some(identity) == record.master => {
+                Ok(Some(identity))
+            }
             _ => Ok(None),
         }
     }
@@ -164,9 +166,9 @@ fn uid(raw: &str) -> Option<u32> {
     (uid != u32::MAX && uid.to_string() == raw).then_some(uid)
 }
 
-fn user_roots(domain: &Domain) -> Result<Vec<u32>> {
+pub(crate) fn user_roots(domain: &Domain) -> Result<Vec<u32>> {
     let mut uids: Vec<_> = domain
-        .list_children(&ScopeId::parse("sessiond/user").expect("literal scope"))?
+        .list_children(&domain.root_id())?
         .iter()
         .filter_map(|scope| uid(scope.segments().next_back()?))
         .collect();
@@ -193,9 +195,12 @@ fn read_record(domain: &Domain, uid: u32, sid: &str) -> Result<Option<SessionRec
     if attributes.get("ready").map(String::as_str) != Some("1") {
         return Ok(None);
     }
-    let Some(master) = domain.read_target_identity(&scope, &master())? else {
-        return Ok(None);
-    };
+    // A broken master record never invalidates readiness or resource
+    // retention. Explicit live-master queries and recovery still report it.
+    let master = domain
+        .read_target_identity(&scope, &master())
+        .ok()
+        .flatten();
     if domain.scope_identity(&scope)? != Some(pinned.identity()) {
         return Ok(None);
     }
@@ -223,10 +228,18 @@ fn sessions_for_uid(domain: &Domain, uid: u32) -> Result<Vec<SessionRecord>> {
 
 fn scope_prefix(scope: &ScopeId) -> Option<(u32, &str, Option<&str>)> {
     let mut parts = scope.segments();
-    if parts.next()? != "sessiond" || parts.next()? != "user" {
+    if parts.next()? != "sessiond" {
         return None;
     }
     Some((uid(parts.next()?)?, parts.next()?, parts.next()))
+}
+
+#[cfg(feature = "local-open")]
+pub(crate) fn login_parts(scope: &ScopeId) -> Option<(u32, &str)> {
+    match scope_prefix(scope) {
+        Some((uid, "session", Some(sid))) if validate_session_id(sid).is_ok() => Some((uid, sid)),
+        _ => None,
+    }
 }
 
 fn session_in_scope(domain: &Domain, scope: &ScopeId) -> Result<Option<SessionRecord>> {
@@ -240,7 +253,7 @@ fn session_in_scope(domain: &Domain, scope: &ScopeId) -> Result<Option<SessionRe
 
 fn managed_owner(domain: &Domain, scope: &ScopeId) -> Result<Option<u32>> {
     match scope_prefix(scope) {
-        Some((uid, "service", _)) => Ok(domain
+        Some((uid, "manager", _)) => Ok(domain
             .scope_identity(&well_known::sessiond_user_service(uid))?
             .map(|_| uid)),
         Some((uid, "session", Some(sid))) if validate_session_id(sid).is_ok() => {

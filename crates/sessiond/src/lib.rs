@@ -1,11 +1,7 @@
-mod auth;
 pub mod config;
 mod core;
 pub mod dbus;
 mod dispatch;
-mod inventory;
-mod runtime;
-mod runtime_parent;
 pub mod scheduler;
 mod shutdown;
 mod startup;

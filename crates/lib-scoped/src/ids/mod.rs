@@ -1,7 +1,7 @@
 //! Portable identifiers, migrated from scope-id into lib-scoped.
 //!
 //! Scope IDs are fully qualified `/`-separated paths, including a caller-owned
-//! domain, such as `sessiond/user/1000/service`. This module knows only naming
+//! domain, such as `sessiond/1000/manager`. This module knows only naming
 //! syntax and conventional builders; it does not grant filesystem permissions
 //! or establish policy for unprivileged scope creation.
 #![forbid(unsafe_code)]
@@ -200,23 +200,23 @@ pub mod well_known {
         ScopeId(format!("user/{uid}"))
     }
 
-    /// `sessiond/user/<uid>`: root-only, sessiond's own namespace for one user.
+    /// `sessiond/<uid>`: root-only, sessiond's own namespace for one user.
     pub fn sessiond_user_root(uid: u32) -> ScopeId {
-        ScopeId(format!("sessiond/user/{uid}"))
+        ScopeId(format!("sessiond/{uid}"))
     }
 
-    /// `sessiond/user/<uid>/service`: the user's service manager scope.
+    /// `sessiond/<uid>/manager`: the user's service manager scope.
     pub fn sessiond_user_service(uid: u32) -> ScopeId {
-        ScopeId(format!("sessiond/user/{uid}/service"))
+        ScopeId(format!("sessiond/{uid}/manager"))
     }
 
-    /// `sessiond/user/<uid>/session`: the prefix under which individual
+    /// `sessiond/<uid>/session`: the prefix under which individual
     /// session scopes for this user live.
     pub fn sessiond_user_session_root(uid: u32) -> ScopeId {
-        ScopeId(format!("sessiond/user/{uid}/session"))
+        ScopeId(format!("sessiond/{uid}/session"))
     }
 
-    /// `sessiond/user/<uid>/session/<sid>`: one session's scope. `sid` is
+    /// `sessiond/<uid>/session/<sid>`: one session's scope. `sid` is
     /// validated as a single segment.
     pub fn sessiond_user_session(uid: u32, sid: &str) -> Result<ScopeId, ParseError> {
         sessiond_user_session_root(uid).join(sid)
@@ -337,17 +337,17 @@ mod tests {
         assert_eq!(well_known::user_root(1000).as_str(), "user/1000");
         assert_eq!(
             well_known::sessiond_user_service(1000).as_str(),
-            "sessiond/user/1000/service"
+            "sessiond/1000/manager"
         );
         assert_eq!(
             well_known::sessiond_user_session_root(1000).as_str(),
-            "sessiond/user/1000/session"
+            "sessiond/1000/session"
         );
         assert_eq!(
             well_known::sessiond_user_session(1000, "abc")
                 .unwrap()
                 .as_str(),
-            "sessiond/user/1000/session/abc"
+            "sessiond/1000/session/abc"
         );
         assert!(well_known::sessiond_user_session(1000, "a/b").is_err());
     }

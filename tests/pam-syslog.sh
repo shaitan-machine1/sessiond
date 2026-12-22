@@ -1,11 +1,11 @@
 #!/bin/bash
-# Actual modules, private PAM stacks: real errors, literal-format logging,
-# optional readiness failure, non-UTF8 stale runtime sanitization and failed unset.
+# Actual module, private PAM stacks: literal-format logging, non-UTF8 stale
+# runtime sanitization and failure to clear stale input before local open.
 set -euo pipefail
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 for command in cargo cc; do command -v "$command" >/dev/null || exit 77; done
 [[ $EUID != 0 ]] || { echo 'build as a normal user' >&2; exit 77; }
-cargo build --manifest-path "$repo/Cargo.toml" --locked -p pam-sessiond-core -p pam-sessiond-ready
+cargo build --manifest-path "$repo/Cargo.toml" --locked -p pam-sessiond
 work=$(mktemp -d /tmp/sessiond-pam-syslog.XXXXXX)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/pam.d"
@@ -39,26 +39,27 @@ int main(int argc, char **argv) {
     if (argc != 5) return 64;
     struct pam_conv conv = {conversation,NULL}; pam_handle_t *h = NULL;
     int s = pam_start_confdir(argv[1], argv[2], &conv, argv[3], &h); if (s) return 1;
-    if (pam_putenv(h,"XDG_RUNTIME_DIR=\xff") || pam_putenv(h,"XDG_SESSION_ID=unchanged") || pam_putenv(h,"UNRELATED=keep")) return 2;
+    if (pam_putenv(h,"XDG_RUNTIME_DIR=\xff") || pam_putenv(h,"XDG_SESSION_ID=forged") ||
+        pam_putenv(h,"SESSION_RUNTIME_DIR=/forged") || pam_putenv(h,"UNRELATED=keep")) return 2;
     s = pam_open_session(h,0);
-    int good = strcmp(argv[4],"required") == 0 ? s != PAM_SUCCESS : s == PAM_SUCCESS;
-    if (strcmp(argv[4],"optional") == 0) good = good && !pam_getenv(h,"XDG_RUNTIME_DIR");
-    if (strcmp(argv[4],"failed-unset") == 0) good = good && pam_getenv(h,"XDG_RUNTIME_DIR") != NULL;
-    good = good && !strcmp(pam_getenv(h,"XDG_SESSION_ID"),"unchanged") && !strcmp(pam_getenv(h,"UNRELATED"),"keep");
+    int good = s != PAM_SUCCESS && !strcmp(pam_getenv(h,"UNRELATED"),"keep");
+    if (!strcmp(argv[4],"cleared"))
+        good = good && !pam_getenv(h,"XDG_RUNTIME_DIR") && !pam_getenv(h,"SESSION_RUNTIME_DIR") && !pam_getenv(h,"XDG_SESSION_ID");
+    if (!strcmp(argv[4],"failed-unset"))
+        good = good && pam_getenv(h,"XDG_RUNTIME_DIR") && !pam_getenv(h,"SESSION_RUNTIME_DIR") && !pam_getenv(h,"XDG_SESSION_ID");
     pam_end(h,s); return good ? 0 : 3;
 }
 EOF
 cc -shared -fPIC -Wall -Wextra -Werror "$work/shim.c" -ldl -o "$work/shim.so"
 cc -Wall -Wextra -Werror "$work/app.c" -lpam -o "$work/app"
-printf 'session required %s fail_open\n' "$repo/target/debug/libpam_sessiond_core.so" >"$work/pam.d/core"
-printf 'session required pam_permit.so\nsession optional %s unknown=%%s\n' "$repo/target/debug/libpam_sessiond_ready.so" >"$work/pam.d/ready"
+printf 'session required %s\n' "$repo/target/debug/libpam_sessiond.so" >"$work/pam.d/public"
+printf 'session required %s unknown=%%s\n' "$repo/target/debug/libpam_sessiond.so" >"$work/pam.d/invalid"
 export PAM_SYSLOG_CAPTURE="$work/syslog" LD_PRELOAD="$work/shim.so"
-"$work/app" core "$(id -un)" "$work/pam.d" required
-"$work/app" ready "$(id -un)" "$work/pam.d" optional
-FAIL_PAM_UNSET=1 "$work/app" ready "$(id -un)" "$work/pam.d" failed-unset
+"$work/app" invalid "$(id -un)" "$work/pam.d" required
+"$work/app" public "$(id -un)" "$work/pam.d" cleared
+FAIL_PAM_UNSET=1 "$work/app" public "$(id -un)" "$work/pam.d" failed-unset
 unset LD_PRELOAD
 grep -Fx 'format=%s' "$work/syslog"
-grep -Fx 'message=pam_sessiond_core: unknown core option: fail_open' "$work/syslog"
-grep -Fx 'message=pam_sessiond_ready: unknown readiness option: unknown=%s' "$work/syslog"
-grep -Fx 'message=pam_sessiond_ready: PAM environment operation failed: BUF_ERR' "$work/syslog"
+grep -Fx 'message=pam_sessiond: unknown session option: unknown=%s' "$work/syslog"
+grep -Fx 'message=pam_sessiond: cannot clear inherited XDG_RUNTIME_DIR' "$work/syslog"
 echo 'actual PAM module failure, sanitization and safe-log tests passed'

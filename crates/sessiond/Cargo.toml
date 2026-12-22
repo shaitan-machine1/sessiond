@@ -12,7 +12,7 @@ humantime.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 libc.workspace = true
 lib-scoped.workspace = true
-lib-sessiond = { workspace = true, default-features = false, features = ["wire-serde"] }
+lib-sessiond = { workspace = true, features = ["local-open", "wire-serde"] }
 nix.workspace = true
 serde.workspace = true
 thiserror.workspace = true

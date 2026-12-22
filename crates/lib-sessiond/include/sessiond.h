@@ -19,6 +19,7 @@ extern "C" {
  * started. Unexpected internal panics terminate the host; ordinary errors do not.
  */
 typedef struct sessiond_client sessiond_client;
+typedef struct sessiond_opened_session sessiond_opened_session;
 typedef struct { uint32_t code; char *message; char *remote_name; } sessiond_error;
 typedef struct { char *sid; uint32_t uid; char *runtime_dir; } sessiond_session;
 typedef struct { sessiond_session *items; size_t length; } sessiond_sessions;
@@ -42,13 +43,14 @@ enum sessiond_event_kind { SESSIOND_SESSION_NEW = 1, SESSIOND_SESSION_REMOVED,
 uint32_t sessiond_client_new(const char *address, uint64_t timeout_ms,
                             sessiond_client **result, sessiond_error **error);
 void sessiond_client_free(sessiond_client *);
-/* Root-only local self-migration; no bus call, readiness or lifecycle lock.
- * NULL root selects /sys/fs/cgroup. Unsupported: simultaneous open calls in one
- * process. Use a separate PAM host for each independent session. runtime_dir in
- * the returned local result is NULL. A partial failure may leave containment.
+/* Root-only login open/close, with no bus calls. One host per independent
+ * login. NULL root selects /sys/fs/cgroup. The returned handle must be used
+ * by the original host only. Freeing it is not a close operation.
  */
-uint32_t sessiond_open_session(uint32_t uid, const char *root,
-                              sessiond_session **result, sessiond_error **error);
+uint32_t sessiond_open_local_session(uint32_t uid, uint32_t gid, const char *root,
+    sessiond_opened_session **handle, sessiond_session **result, sessiond_error **error);
+uint32_t sessiond_close_local_session(sessiond_opened_session *, sessiond_error **);
+void sessiond_opened_session_free(sessiond_opened_session *);
 uint32_t sessiond_current_process_start_time(uint64_t *result, sessiond_error **error);
 /* Local read; pass /sys/fs/cgroup for the normal root. runtime_dir is NULL. */
 uint32_t sessiond_list_sessions(const char *cgroup_root, sessiond_sessions **, sessiond_error **);
@@ -56,16 +58,8 @@ uint32_t sessiond_get_session(sessiond_client *, const char *sid, sessiond_sessi
 uint32_t sessiond_get_session_by_pid(sessiond_client *, uint32_t pid, uint64_t start_time, sessiond_session **, sessiond_error **);
 uint32_t sessiond_get_session_master_pid(sessiond_client *, const char *sid, uint32_t *pid, uint64_t *start_time, sessiond_error **);
 uint32_t sessiond_get_session_attrs(sessiond_client *, const char *sid, sessiond_attributes **, sessiond_error **);
-uint32_t sessiond_ensure_session_ready(sessiond_client *, sessiond_session **, sessiond_error **);
-uint32_t sessiond_update_session_attrs(sessiond_client *, const char *sid,
-    const sessiond_attribute *set, size_t set_length,
-    const char *const *remove, size_t remove_length, sessiond_error **);
-/* Resolve the authenticated caller's enclosing session, including unready scopes. */
-uint32_t sessiond_schedule_close_session(sessiond_client *, sessiond_error **);
-/* Success certifies session-tree removal only, not shared-resource cleanup.
- * Pending/timeout is not success; admitted cleanup continues.
- */
-uint32_t sessiond_close_session(sessiond_client *, const char *sid, sessiond_error **);
+/* Acquire the shared runtime for a valid login UID as authenticated root. */
+uint32_t sessiond_ensure_user_resources(sessiond_client *, uint32_t uid, sessiond_error **);
 uint32_t sessiond_subscribe(sessiond_client *, sessiond_error **);
 /* Explicitly pumps the transport. NULL event on success means no event yet.
  * Owner replacement or overflow invalidates cached inventory/subscriptions.

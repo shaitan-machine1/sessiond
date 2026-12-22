@@ -1,5 +1,5 @@
-//! Local session containment and synchronous sessiond clients. No lifecycle locks,
-//! runtime/manager orchestration, executor or background worker belongs here.
+//! Local login lifecycle, read-only containment inventory and synchronous
+//! Sessiond clients. Shared user resource policy belongs to the daemon.
 #[cfg(feature = "blocking-client")]
 pub mod bus;
 #[cfg(feature = "c-api")]
@@ -10,9 +10,11 @@ pub use lib_scoped::{ProcessHandle, ProcessIdentity};
 mod local;
 #[cfg(feature = "local-open")]
 pub use local::{
-    OpenOptions, OpenedSession, SessionDraft, allocate_session, open_session,
-    open_session_with_options,
+    OpenOptions, OpenedSession, RecoveryReport, close_session, open_session,
+    open_session_with_options, reconcile_sessions,
 };
+#[doc(hidden)]
+pub mod runtime;
 use std::collections::BTreeMap;
 
 pub type Attributes = BTreeMap<String, String>;

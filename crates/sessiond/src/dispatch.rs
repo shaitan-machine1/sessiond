@@ -45,6 +45,9 @@ pub async fn serve(
     );
     // Manager child reaping is not session-master observation or reconciliation.
     let mut reap = tokio::time::interval(Duration::from_millis(50));
+    let mut topology = tokio::time::interval(Duration::from_millis(200));
+    topology.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    scheduler.observe();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     if let Some(mut pipe) = ready {
@@ -70,6 +73,7 @@ pub async fn serve(
             _ = tokio::signal::ctrl_c() => break Ok(()),
             _ = term.recv() => break Ok(()),
             _ = reap.tick() => scheduler.core().reap_workers(),
+            _ = topology.tick() => scheduler.observe(),
             _ = hup.recv() => break Ok(()),
             Some(result) = calls.join_next(), if !calls.is_empty() => check_task(result),
             next = messages.next() => {

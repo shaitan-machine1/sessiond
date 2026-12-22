@@ -35,6 +35,7 @@ pub struct Domain {
     pub(crate) root: Arc<File>,
     name: String,
     proc_prefix: String,
+    hierarchy: Arc<File>,
 }
 
 impl Domain {
@@ -49,12 +50,13 @@ impl Domain {
                 Error::io(format!("open domain {name}"), e)
             }
         })?;
-        let prefix = cgroup_prefix(cgroup_root.as_ref())
+        let prefix = cgroup_prefix(cgroup_root.as_ref(), &mount)
             .map_err(|e| Error::io("resolve cgroup mount", e))?;
         Ok(Self {
             root: Arc::new(root),
             name: name.to_owned(),
             proc_prefix: format!("{prefix}/{name}"),
+            hierarchy: Arc::new(mount),
         })
     }
 
@@ -173,6 +175,42 @@ impl Domain {
     /// Numeric-PID movement only. Caller controls lifetime/PID-reuse races.
     pub fn move_process(&self, scope: &ScopeId, pid: Pid) -> Result<()> {
         self.pin_scope(scope)?.move_process(pid)
+    }
+
+    /// Move the calling process to the cgroup v2 hierarchy root, not the
+    /// domain root. A delegated/bind-mounted subtree is not a hierarchy root.
+    pub fn move_self_to_hierarchy_root(&self) -> Result<()> {
+        // SAFETY: valid descriptor and writable statfs output.
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        if unsafe { libc::fstatfs(self.hierarchy.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+            return Err(Error::io("stat hierarchy", io::Error::last_os_error()));
+        }
+        if self.proc_prefix != format!("/{}", self.name)
+            || unsafe { stat.assume_init() }.f_type != libc::CGROUP2_SUPER_MAGIC
+        {
+            return Err(Error::io(
+                "move to hierarchy root",
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "requires the writable cgroup v2 hierarchy root",
+                ),
+            ));
+        }
+        write_control(
+            &self.hierarchy,
+            "cgroup.procs",
+            &format!("{}\n", std::process::id()),
+        )
+        .map_err(|e| Error::io("move to hierarchy root", e))?;
+        let membership = fs::read_to_string("/proc/self/cgroup")
+            .map_err(|e| Error::io("verify hierarchy root membership", e))?;
+        if !membership.lines().any(|line| line == "0::/") {
+            return Err(Error::io(
+                "verify hierarchy root membership",
+                io::Error::other("process is not at hierarchy root"),
+            ));
+        }
+        Ok(())
     }
 
     pub fn scope_of(&self, pid: Pid) -> Result<Option<ScopeId>> {
@@ -436,22 +474,25 @@ impl Domain {
     }
 
     pub fn terminate_scope(&self, scope: &ScopeId) -> Result<()> {
+        match self.pin_scope(scope) {
+            Ok(pinned) => pinned.terminate(),
+            Err(error) if error.is_not_found() => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn terminate_in(&self, root: &File, scope: &ScopeId) -> Result<()> {
         if self
             .scope_of(std::process::id())?
             .is_some_and(|s| s.is_or_is_under(scope))
         {
             return Err(Error::SelfFreeze);
         }
-        let root = match self.open_scope(scope) {
-            Ok(dir) => dir,
-            Err(e) if e.is_not_found() => return Ok(()),
-            Err(e) => return Err(e),
-        };
         let operation = (|| {
-            write_control(&root, "cgroup.freeze", "1")
+            write_control(root, "cgroup.freeze", "1")
                 .map_err(|e| Error::io("request freeze", e))?;
             let deadline = Instant::now() + FREEZE_TIMEOUT;
-            while !read_event(&root, "frozen").map_err(|e| Error::io("confirm freeze", e))? {
+            while !read_event(root, "frozen").map_err(|e| Error::io("confirm freeze", e))? {
                 if Instant::now() >= deadline {
                     return Err(Error::io(
                         "confirm freeze",
@@ -468,7 +509,7 @@ impl Domain {
                 root.try_clone()
                     .map_err(|e| Error::io("duplicate scope descriptor", e))?,
             )];
-            collect_dirs(&root, scope, &mut scopes)?;
+            collect_dirs(root, scope, &mut scopes)?;
             let mut handles = Vec::new();
             for (_, dir) in scopes {
                 let contents = read_control(&dir, "cgroup.procs")
@@ -512,7 +553,7 @@ impl Domain {
         // Ordinary errors, including a failed freeze request, always attempt
         // thaw. Process death is intentionally not recoverable by an RAII promise.
         let thaw =
-            write_control(&root, "cgroup.freeze", "0").map_err(|e| Error::io("thaw scope", e));
+            write_control(root, "cgroup.freeze", "0").map_err(|e| Error::io("thaw scope", e));
         match (operation, thaw) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
@@ -550,6 +591,87 @@ impl ScopeHandle {
     pub fn assign_target(&self, target: &TargetId, pid: Pid) -> Result<()> {
         self.domain
             .assign_in(&self.directory, &self.scope, target, pid)
+    }
+
+    pub fn target_status(&self, target: &TargetId) -> Result<TargetStatus> {
+        self.validate_instance()?;
+        let identity = read_identity(&self.directory, target)
+            .map_err(|e| Error::io("read pinned target", e))?;
+        self.validate_instance()?;
+        let Some(identity) = identity else {
+            return Ok(TargetStatus::Untracked);
+        };
+        match pin_identity(identity).map_err(|e| Error::io("query pinned target", e))? {
+            Some(_) => Ok(TargetStatus::Running(identity)),
+            None => Ok(TargetStatus::Exited(identity)),
+        }
+    }
+
+    /// Serialize competing manual operations on this scope instance. Not
+    /// required for a locally owned PAM transaction; a live master protects it.
+    pub fn try_lock_recovery(&self) -> Result<Option<File>> {
+        self.validate_instance()?;
+        let dir = open_at(&self.directory, ".", libc::O_RDONLY | libc::O_DIRECTORY)
+            .map_err(|e| Error::io("open recovery lock", e))?;
+        if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let error = io::Error::last_os_error();
+            return if error.kind() == io::ErrorKind::WouldBlock {
+                Ok(None)
+            } else {
+                Err(Error::io("lock scope recovery", error))
+            };
+        }
+        self.validate_instance()?;
+        Ok(Some(dir))
+    }
+
+    pub fn populated(&self) -> Result<bool> {
+        self.validate_instance()?;
+        read_event(&self.directory, "populated")
+            .map_err(|e| Error::io("query pinned population", e))
+    }
+
+    pub fn terminate(&self) -> Result<()> {
+        self.validate_instance()?;
+        self.domain.terminate_in(&self.directory, &self.scope)
+    }
+
+    pub fn kill(&self) -> Result<()> {
+        self.validate_instance()?;
+        if self
+            .domain
+            .scope_of(std::process::id())?
+            .is_some_and(|id| id.is_or_is_under(&self.scope))
+        {
+            return Err(Error::SelfFreeze);
+        }
+        write_control(&self.directory, "cgroup.kill", "1")
+            .map_err(|e| Error::io("kill pinned scope", e))
+    }
+
+    pub fn remove_children(&self) -> Result<()> {
+        self.validate_instance()?;
+        let mut children = Vec::new();
+        collect_dirs(&self.directory, &self.scope, &mut children)?;
+        for (id, directory) in children.into_iter().rev() {
+            self.validate_instance()?;
+            if self.domain.scope_identity(&id)? == Some(identity_of(&directory)?) {
+                self.domain.remove_scope(&id)?;
+            }
+        }
+        self.validate_instance()?;
+        if !child_dirs(&self.directory)?.is_empty() {
+            return Err(Error::io(
+                "remove child scopes",
+                io::Error::from_raw_os_error(libc::EBUSY),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn remove(&self) -> Result<()> {
+        self.validate_instance()?;
+        self.domain.remove_scope(&self.scope)
     }
 
     fn validate_instance(&self) -> Result<()> {
@@ -843,42 +965,39 @@ fn read_xattr_names(dir: &File) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn cgroup_prefix(root: &Path) -> io::Result<String> {
+fn cgroup_prefix(root: &Path, directory: &File) -> io::Result<String> {
     let root = fs::canonicalize(root)?;
+    let fdinfo = fs::read_to_string(format!("/proc/self/fdinfo/{}", directory.as_raw_fd()))?;
+    let mount_id = fdinfo
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .map(str::trim)
+        .ok_or_else(|| io::Error::other("missing mount ID for cgroup root"))?;
     let mounts = fs::read_to_string("/proc/self/mountinfo")?;
-    let mut selected: Option<(PathBuf, String)> = None;
     for line in mounts.lines() {
         let Some((left, right)) = line.split_once(" - ") else {
             continue;
         };
-        if right.split_whitespace().next() != Some("cgroup2") {
+        let fields: Vec<_> = left.split_whitespace().take(5).collect();
+        if fields.len() < 5 || fields[0] != mount_id {
             continue;
         }
-        let fields: Vec<_> = left.split_whitespace().collect();
-        if fields.len() < 5 {
-            continue;
+        if right.split_whitespace().next() != Some("cgroup2") {
+            // Plain-directory fixtures exercise structure, not cgroups.
+            return Ok(String::new());
         }
         let mount = PathBuf::from(unescape_mount(fields[4]));
-        if root.starts_with(&mount)
-            && selected
-                .as_ref()
-                .is_none_or(|(previous, _)| mount.as_os_str().len() > previous.as_os_str().len())
-        {
-            selected = Some((mount, unescape_mount(fields[3])));
-        }
+        let relative = root.strip_prefix(mount).map_err(io::Error::other)?;
+        let mounted_root = unescape_mount(fields[3]);
+        return Ok(format!(
+            "{}/{}",
+            mounted_root.trim_end_matches('/'),
+            relative.display()
+        )
+        .trim_end_matches('/')
+        .to_owned());
     }
-    // Plain-directory fixtures intentionally exercise structure, not cgroups.
-    let Some((mount, mounted_root)) = selected else {
-        return Ok(String::new());
-    };
-    let relative = root.strip_prefix(mount).expect("checked mount prefix");
-    Ok(format!(
-        "{}/{}",
-        mounted_root.trim_end_matches('/'),
-        relative.display()
-    )
-    .trim_end_matches('/')
-    .to_owned())
+    Err(io::Error::other("cgroup descriptor mount not found"))
 }
 fn unescape_mount(value: &str) -> String {
     value

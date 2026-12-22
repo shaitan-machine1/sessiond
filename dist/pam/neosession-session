@@ -1,2 +1,0 @@
-#%PAM-1.0
-session required pam_neosession.so

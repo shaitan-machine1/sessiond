@@ -1,343 +1,97 @@
 use super::*;
-use std::fs;
-use std::os::fd::AsRawFd;
-use std::time::UNIX_EPOCH;
-pub(super) const SID: &str = "0123456789abcdef0123456789abcdef";
-pub(super) fn fixture(
-    linger: bool,
-) -> (
+const SID: &str = "0123456789abcdef0123456789abcdef";
+fn fixture() -> (
     tempfile::TempDir,
+    SessionCore,
     Domain,
-    Arc<SessionCore>,
     tokio::sync::mpsc::Receiver<Signal>,
 ) {
     let root = tempfile::tempdir().unwrap();
     let domain = Domain::create(root.path(), "sessiond").unwrap();
-    for raw in [
-        "sessiond/user",
-        "sessiond/user/1000",
-        "sessiond/user/1000/session",
-    ] {
-        domain.create_scope(&ScopeId::parse(raw).unwrap()).unwrap();
-    }
-    domain
-        .create_scope(&well_known::sessiond_user_session(1000, SID).unwrap())
-        .unwrap();
-    let (sender, receiver) = tokio::sync::mpsc::channel(8);
-    let core = SessionCore::with_signals(
+    let (signals, receiver) = tokio::sync::mpsc::channel(32);
+    let mut core = SessionCore::with_signals(
         Config {
             cgroup_root: root.path().into(),
-            runtime_parent: root.path().join("runtime"),
-            linger,
             ..Config::default()
         },
-        sender,
+        signals,
     )
     .unwrap();
-    (root, domain, Arc::new(core), receiver)
+    core.runtime_parent = root.path().join("shared");
+    (root, core, domain, receiver)
 }
-pub(super) fn record(root: &std::path::Path, value: &str) {
-    let directory = fs::File::open(root.join(format!("sessiond/user/1000/session/{SID}"))).unwrap();
-    // SAFETY: fixture-only directory, static xattr name, initialized record bytes.
-    assert_eq!(
-        unsafe {
-            libc::fsetxattr(
-                directory.as_raw_fd(),
-                c"user.scoped.target.master".as_ptr(),
-                value.as_ptr().cast(),
-                value.len(),
-                0,
-            )
-        },
-        0
-    );
-}
+
 #[test]
-fn initializer_age_uses_precise_mtime_and_a_fixed_ten_second_boundary() {
-    let now = UNIX_EPOCH + Duration::from_secs(20);
-    for (seconds, nanoseconds, expired) in [
-        (10, 0, true),
-        (10, 1, false),
-        (9, 999_999_999, true),
-        (21, 0, false),
-        (-1, 500_000_000, true),
-    ] {
-        assert_eq!(
-            initializer_expired(
-                lib_scoped::Timestamp {
-                    seconds,
-                    nanoseconds
-                },
-                now
-            )
-            .unwrap(),
-            expired
-        );
+fn watcher_publishes_ready_and_withdrawal_without_a_live_master() {
+    let (_root, core, domain, mut signals) = fixture();
+    core.observe().unwrap();
+    let prefix = well_known::sessiond_user_root(1000);
+    let sessions = well_known::sessiond_user_session_root(1000);
+    let login = sessions.join(SID).unwrap();
+    for id in [&prefix, &sessions, &login] {
+        domain.create_scope(id).unwrap();
     }
-    assert!(
-        initializer_expired(
-            lib_scoped::Timestamp {
-                seconds: 0,
-                nanoseconds: 1_000_000_000
-            },
-            now
-        )
-        .is_err()
-    );
-}
-#[test]
-fn validity_hides_partial_roots_and_ready_is_daemon_owned() {
-    let (root, _, core, mut signals) = fixture(false);
-    assert_eq!(
-        core.get_master(SID).unwrap_err().public().code,
-        ErrorCode::SessionNotFound
-    );
-    assert!(core.list_infos().unwrap().is_empty());
-    assert!(core.find_session(SID).unwrap().is_some());
-    let (_, _, pinned) = core.session_scope(SID).unwrap();
-    record(
-        root.path(),
-        &format!(
-            "v2:{}:{}",
-            std::process::id(),
-            lib_scoped::read_start_time(std::process::id()).unwrap()
-        ),
-    );
-    assert!(core.get_session(SID).is_err());
-    let attributes = Attributes::from([
-        ("runtime_dir".into(), "/inert".into()),
-        ("sid".into(), "not-an-identity".into()),
-        ("XDG_SEAT".into(), "opaque".into()),
-    ]);
-    core.update_attrs(
-        core.session_scope(SID).unwrap().2,
-        attributes.clone(),
-        vec![],
-    )
-    .unwrap();
-    let mut published = attributes.clone();
-    published.insert("ready".into(), "1".into());
-    pinned.replace_attributes(&published).unwrap();
-    assert_eq!(core.get_attrs(SID).unwrap(), published);
-    assert_eq!(core.get_session(SID).unwrap().sid, SID);
-    assert!(
-        core.update_attrs(
-            core.session_scope(SID).unwrap().2,
-            Attributes::from([("ready".into(), "0".into())]),
-            vec![]
-        )
-        .is_err()
-    );
-    assert!(
-        core.update_attrs(
-            core.session_scope(SID).unwrap().2,
-            Attributes::new(),
-            vec!["ready".into()]
-        )
-        .is_err()
-    );
-    assert!(
-        core.update_attrs(
-            core.session_scope(SID).unwrap().2,
-            attributes.clone(),
-            vec!["sid".into()]
-        )
-        .is_err()
-    );
-    assert_eq!(core.get_attrs(SID).unwrap(), published);
-    assert!(
-        core.update_attrs(
-            core.session_scope(SID).unwrap().2,
-            Attributes::new(),
-            vec!["sid".into(), "missing".into()],
-        )
-        .is_err()
-    );
-    assert_eq!(core.get_attrs(SID).unwrap(), published);
-    record(root.path(), "malformed");
-    assert!(core.list_infos().is_err());
-    assert_eq!(
-        core.get_master(SID).unwrap_err().public().code,
-        ErrorCode::BackendError
-    );
-    assert!(core.reconcile(1000).is_err());
-    assert!(core.find_session(SID).unwrap().is_some());
+    core.observe().unwrap();
     assert!(signals.try_recv().is_err());
-}
-#[test]
-fn dead_or_reused_master_stays_public_without_a_live_leader() {
-    let (root, domain, core, mut signals) = fixture(false);
-    let scope = well_known::sessiond_user_session(1000, SID).unwrap();
-    domain
-        .pin_scope(&scope)
-        .unwrap()
+    let scope = domain.pin_scope(&login).unwrap();
+    scope
         .replace_attributes(&Attributes::from([("ready".into(), "1".into())]))
         .unwrap();
-    record(
-        root.path(),
-        &format!(
-            "v2:{}:{}",
-            std::process::id(),
-            lib_scoped::read_start_time(std::process::id()).unwrap() + 1
-        ),
-    );
-    assert_eq!(core.list_infos().unwrap().len(), 1);
-    assert_eq!(core.get_session(SID).unwrap().sid, SID);
-    assert_eq!(
-        core.get_attrs(SID)
-            .unwrap()
-            .get("ready")
-            .map(String::as_str),
-        Some("1")
-    );
+    assert_eq!(core.observe().unwrap(), [1000].into());
+    assert!(matches!(signals.try_recv().unwrap(), Signal::New { sid, uid: 1000 } if sid == SID));
+    assert!(core.has_login(1000).unwrap());
+    assert_eq!(core.get_session(SID).unwrap().runtime_dir, "/run/user/1000");
     assert_eq!(
         core.get_master(SID).unwrap_err().public().code,
         ErrorCode::MasterNotRecorded
     );
-    assert!(domain.scope_identity(&scope).unwrap().is_some());
-    assert!(signals.try_recv().is_err());
+    scope.replace_attributes(&Attributes::new()).unwrap();
+    assert_eq!(core.observe().unwrap(), [1000].into());
+    assert!(
+        matches!(signals.try_recv().unwrap(), Signal::Removed { sid, uid: 1000 } if sid == SID)
+    );
+    assert!(
+        domain.scope_identity(&login).unwrap().is_some(),
+        "observer must never reap"
+    );
 }
+
 #[test]
-fn process_lookup_is_instance_checked_and_queries_never_repair() {
-    let (root, _, core, _) = fixture(false);
-    let start = lib_sessiond::current_process_start_time().unwrap();
-    assert_eq!(
-        core.session_by_pid(std::process::id(), start + 1)
-            .unwrap_err()
-            .public()
-            .code,
-        ErrorCode::ProcessChanged
-    );
-    assert_eq!(
-        core.session_by_pid(std::process::id(), start)
-            .unwrap_err()
-            .public()
-            .code,
-        ErrorCode::NoSession
-    );
-    assert_eq!(
-        core.session_by_pid(0, 0).unwrap_err().public().code,
-        ErrorCode::InvalidArgument
-    );
-    let mut child = std::process::Command::new("sleep")
-        .arg("10")
-        .spawn()
-        .unwrap();
-    let pid = child.id();
-    let start = lib_scoped::read_start_time(pid).unwrap();
-    child.kill().unwrap();
-    child.wait().unwrap();
-    assert_eq!(
-        core.session_by_pid(pid, start).unwrap_err().public().code,
-        ErrorCode::ProcessNotFound
-    );
-    assert!(!root.path().join("runtime").exists());
-}
-#[test]
-fn recent_or_future_untracked_roots_are_not_cleanup_eligible() {
-    let (root, domain, core, mut signals) = fixture(true);
-    let id = well_known::sessiond_user_session(1000, SID).unwrap();
-    let directory = fs::File::open(root.path().join(id.as_str())).unwrap();
-    for time in [
-        SystemTime::now(),
-        SystemTime::now() + Duration::from_secs(60),
+fn acquisition_refuses_invalid_uid_or_absent_login_before_any_runtime_effect() {
+    let (_root, core, _domain, _) = fixture();
+    for (uid, code) in [
+        (u32::MAX, ErrorCode::InvalidArgument),
+        (1000, ErrorCode::NoSession),
     ] {
-        directory
-            .set_times(fs::FileTimes::new().set_modified(time))
-            .unwrap();
-        core.reconcile(1000).unwrap();
-        assert!(domain.scope_identity(&id).unwrap().is_some());
+        assert_eq!(
+            core.ensure_user_resources(uid).unwrap_err().public().code,
+            code
+        );
     }
-    assert!(!root.path().join("runtime").exists());
-    assert!(signals.try_recv().is_err());
+    assert!(!core.runtime_parent.exists());
 }
+
 #[test]
-fn obsolete_generation_close_does_not_touch_a_replacement_or_emit_removal() {
-    let (_root, domain, core, mut signals) = fixture(true);
-    let id = well_known::sessiond_user_session(1000, SID).unwrap();
-    let old = domain.pin_scope(&id).unwrap();
-    domain.remove_scope(&id).unwrap();
-    domain.create_scope(&id).unwrap();
-    let new = domain.pin_scope(&id).unwrap();
-    assert_ne!(new.identity(), old.identity());
-    core.close_tree(SID, Some(old.identity())).unwrap();
-    assert_eq!(domain.scope_identity(&id).unwrap(), Some(new.identity()));
-    assert!(signals.try_recv().is_err());
+fn reconciliation_does_not_remove_unready_scopes() {
+    let (_root, core, domain, _) = fixture();
+    let prefix = well_known::sessiond_user_root(1000);
+    let sessions = well_known::sessiond_user_session_root(1000);
+    let login = sessions.join(SID).unwrap();
+    for id in [&prefix, &sessions, &login] {
+        domain.create_scope(id).unwrap();
+    }
+    assert!(!core.reconcile(1000).unwrap());
+    assert!(domain.scope_identity(&login).unwrap().is_some());
 }
+
 #[test]
-fn an_admitted_attribute_patch_cannot_follow_a_replacement_generation() {
-    let (_root, domain, core, _) = fixture(false);
-    let old = core.session_scope(SID).unwrap().2;
-    let id = old.id().clone();
-    domain.remove_scope(&id).unwrap();
-    domain.create_scope(&id).unwrap();
-    assert!(
-        core.update_attrs(
-            old,
-            Attributes::from([("key".into(), "value".into())]),
-            vec![]
-        )
-        .is_err()
-    );
-    assert!(
-        core.session_scope(SID)
-            .unwrap()
-            .2
-            .get_attributes()
-            .unwrap()
-            .is_empty()
-    );
-}
-#[test]
-fn absent_tree_close_completion_is_not_shared_resource_cleanup() {
-    let (root, domain, core, mut signals) = fixture(false);
-    let id = well_known::sessiond_user_session(1000, SID).unwrap();
-    let generation = domain.scope_identity(&id).unwrap().unwrap();
-    domain.remove_scope(&id).unwrap();
-    fs::write(root.path().join("shared-resource-marker"), "keep").unwrap();
-    let (result, receiver) = tokio::sync::watch::channel(None);
-    core.completions
-        .lock()
-        .unwrap()
-        .insert(SID.into(), Arc::new(CloseCompletion { generation, result }));
-    core.close_tree(SID, Some(generation)).unwrap();
-    assert!(receiver.borrow().as_ref().unwrap().is_ok());
-    assert!(root.path().join("shared-resource-marker").exists());
-    assert!(signals.try_recv().is_err());
-}
-#[test]
-#[ignore = "requires root; disposable runtime-only fixture, no real cgroup"]
-fn young_invalid_roots_do_not_retain_runtime_or_get_pruned() {
-    assert_eq!(unsafe { libc::geteuid() }, 0);
-    let (root, domain, core, mut signals) = fixture(false);
-    runtime::ensure(&core.config.runtime_parent, 1000, 1000).unwrap();
-    core.reconcile(1000).unwrap();
-    assert!(!root.path().join("runtime/1000").exists());
-    assert!(
-        domain
-            .scope_identity(&well_known::sessiond_user_session(1000, SID).unwrap())
-            .unwrap()
-            .is_some()
-    );
-    assert!(signals.try_recv().is_err());
-}
-#[test]
-#[ignore = "requires root; disposable runtime-only fixture, no real cgroup"]
-fn failed_runtime_cleanup_keeps_uid_discoverable_until_confirmed_removal() {
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(unsafe { libc::geteuid() }, 0);
-    let (root, domain, core, _) = fixture(false);
+fn reconcile_never_removes_an_unrecognized_manager_scope() {
+    let (_root, core, domain, _) = fixture();
     domain
-        .remove_scope(&well_known::sessiond_user_session(1000, SID).unwrap())
+        .create_scope(&well_known::sessiond_user_root(1000))
         .unwrap();
-    runtime::ensure(&core.config.runtime_parent, 1000, 1000).unwrap();
-    let runtime = root.path().join("runtime/1000");
-    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
+    let manager = well_known::sessiond_user_service(1000);
+    domain.create_scope(&manager).unwrap();
     assert!(core.reconcile(1000).is_err());
-    assert_eq!(core.uids().unwrap(), vec![1000]);
-    assert!(runtime.exists());
-    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
-    core.reconcile(1000).unwrap();
-    assert!(core.uids().unwrap().is_empty());
-    assert!(!runtime.exists());
+    assert!(domain.scope_identity(&manager).unwrap().is_some());
 }

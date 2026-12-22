@@ -10,6 +10,7 @@ fn manager_start_never_blocks_acquisition_but_keeps_teardown_out_of_lane() {
     let (reply, _) = oneshot::channel();
     state.requests.push_back(Request {
         uid: Some(1000),
+        exclude_manager: false,
         effect: Box::new(|_| Ok(Box::new(()))),
         reply,
         _permit: Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap()),
@@ -19,6 +20,27 @@ fn manager_start_never_blocks_acquisition_but_keeps_teardown_out_of_lane() {
     assert!(state.take().is_none());
     state.starting.remove(&1000);
     assert!(matches!(state.take(), Some(Work::Reconcile(1000))));
+}
+
+#[test]
+fn manual_cleanup_cannot_overlap_manager_start() {
+    let mut state = State::default();
+    state.starts.insert(1000);
+    assert_eq!(state.take_start(), Some(1000));
+    let (reply, _) = oneshot::channel();
+    state.requests.push_back(Request {
+        uid: Some(1000),
+        exclude_manager: true,
+        effect: Box::new(|_| Ok(Box::new(()))),
+        reply,
+        _permit: Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap()),
+    });
+    assert!(state.take().is_none());
+    state.starting.remove(&1000);
+    state.starts.insert(1000);
+    assert_eq!(state.take_start(), None);
+    assert!(matches!(state.take(), Some(Work::Request(_))));
+    assert_eq!(state.take_start(), None);
 }
 
 #[test]

@@ -80,12 +80,7 @@ impl Manager {
         })?
         .map_err(Into::into)
     }
-    async fn ensure_user_resources(
-        &self,
-        uid: u32,
-        connection: &Connection,
-        header: &Header<'_>,
-    ) -> Result<()> {
+    async fn require_root(connection: &Connection, header: &Header<'_>) -> Result<()> {
         let sender = header
             .sender()
             .ok_or_else(|| WireError::NotAuthorized("missing unique sender".into()))?;
@@ -101,9 +96,18 @@ impl Manager {
         .map_err(|e| WireError::BackendError(e.to_string()))?;
         if credentials.unix_user_id() != Some(0) {
             return Err(WireError::NotAuthorized(
-                "shared acquisition is root-only".into(),
+                "shared runtime administration is root-only".into(),
             ));
         }
+        Ok(())
+    }
+    async fn ensure_user_resources(
+        &self,
+        uid: u32,
+        connection: &Connection,
+        header: &Header<'_>,
+    ) -> Result<()> {
+        Self::require_root(connection, header).await?;
         let scheduler = self.scheduler.clone();
         self.execute(Some(uid), move |core| {
             core.ensure_user_resources(uid)?;
@@ -111,6 +115,26 @@ impl Manager {
             Ok(())
         })
         .await
+    }
+    async fn cleanup_user_runtime(
+        &self,
+        uid: u32,
+        connection: &Connection,
+        header: &Header<'_>,
+    ) -> Result<()> {
+        Self::require_root(connection, header).await?;
+        tokio::time::timeout(
+            REPLY_BUDGET,
+            self.scheduler
+                .execute_exclusive(self.permit.clone(), uid, move |core| {
+                    core.cleanup_user_runtime(uid)
+                }),
+        )
+        .await
+        .map_err(|_| {
+            WireError::Pending("reply deadline expired; admitted cleanup may still run".into())
+        })?
+        .map_err(Into::into)
     }
 }
 
@@ -257,6 +281,10 @@ pub(crate) async fn handle(
                     .ensure_user_resources(uid, connection, &header)
                     .await
             )
+        }
+        "CleanupUserRuntime" => {
+            let (uid,) = args!((u32,));
+            respond!(manager.cleanup_user_runtime(uid, connection, &header).await)
         }
         _ => {
             connection

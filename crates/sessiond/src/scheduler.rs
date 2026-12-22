@@ -16,6 +16,7 @@ type Value = Box<dyn Any + Send>;
 type Effect = Box<dyn FnOnce(&SessionCore) -> Result<Value> + Send>;
 struct Request {
     uid: Option<u32>,
+    exclude_manager: bool,
     effect: Effect,
     reply: oneshot::Sender<Result<Value>>,
     _permit: Permit,
@@ -73,10 +74,12 @@ impl State {
                     }
                 }
                 2 => {
-                    let pos = self
-                        .requests
-                        .iter()
-                        .position(|r| r.uid.is_none_or(|uid| !self.active_uids.contains(&uid)));
+                    let pos = self.requests.iter().position(|r| {
+                        r.uid.is_none_or(|uid| {
+                            !self.active_uids.contains(&uid)
+                                && (!r.exclude_manager || !self.starting.contains(&uid))
+                        })
+                    });
                     if let Some(pos) = pos {
                         let request = self.requests.remove(pos).expect("selected request");
                         if let Some(uid) = request.uid {
@@ -101,6 +104,10 @@ impl State {
                 !self.active_uids.contains(uid)
                     && !self.starting.contains(uid)
                     && !self.reconcile.contains(uid)
+                    && !self
+                        .requests
+                        .iter()
+                        .any(|r| r.exclude_manager && r.uid == Some(**uid))
             })
             .copied()?;
         self.starts.remove(&uid);
@@ -178,6 +185,23 @@ impl Scheduler {
         uid: Option<u32>,
         effect: impl FnOnce(&SessionCore) -> crate::Result<R> + Send + 'static,
     ) -> Result<R> {
+        self.request(permit, uid, false, effect).await
+    }
+    pub(crate) async fn execute_exclusive<R: Send + 'static>(
+        &self,
+        permit: Permit,
+        uid: u32,
+        effect: impl FnOnce(&SessionCore) -> crate::Result<R> + Send + 'static,
+    ) -> Result<R> {
+        self.request(permit, Some(uid), true, effect).await
+    }
+    async fn request<R: Send + 'static>(
+        &self,
+        permit: Permit,
+        uid: Option<u32>,
+        exclude_manager: bool,
+        effect: impl FnOnce(&SessionCore) -> crate::Result<R> + Send + 'static,
+    ) -> Result<R> {
         let (reply, receiver) = oneshot::channel();
         {
             let mut state = self.inner.state.lock().expect("scheduler poisoned");
@@ -192,6 +216,7 @@ impl Scheduler {
             }
             state.requests.push_back(Request {
                 uid,
+                exclude_manager,
                 effect: Box::new(move |core| {
                     effect(core)
                         .map(|value| Box::new(value) as Value)

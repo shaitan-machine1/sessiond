@@ -7,6 +7,7 @@
     <method name="GetSessionMasterPid"><arg name="sid" type="s" direction="in"/><arg name="pid" type="u" direction="out"/><arg name="start_time" type="t" direction="out"/></method>
     <method name="GetSessionAttrs"><arg name="sid" type="s" direction="in"/><arg name="attributes" type="a{ss}" direction="out"/></method>
     <method name="EnsureUserResources"><arg name="uid" type="u" direction="in"/></method>
+    <method name="CleanupUserRuntime"><arg name="uid" type="u" direction="in"/></method>
     <signal name="SessionNew"><arg name="sid" type="s"/><arg name="uid" type="u"/></signal>
     <signal name="SessionRemoved"><arg name="sid" type="s"/><arg name="uid" type="u"/></signal>
   </interface>

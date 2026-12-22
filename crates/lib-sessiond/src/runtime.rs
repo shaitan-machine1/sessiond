@@ -17,10 +17,6 @@ const LOGIN_BYTES: u64 = 64 * 1024 * 1024;
 const SHARED_BYTES: u64 = 256 * 1024 * 1024;
 const LOGIN_INODES: u32 = 16_384;
 const SHARED_INODES: u32 = 65_536;
-// The marker lives on the underlying root-owned 0700 mountpoint, never
-// on the user-owned tmpfs. tmpfs can be mounted in user namespaces where
-// trusted.* xattrs are unavailable even to the privileged mount owner.
-const SHARED_MARK: &CStr = c"user.sessiond.mountpoint";
 
 #[derive(Clone, Copy)]
 pub enum Runtime<'a> {
@@ -186,13 +182,13 @@ impl Parent {
         ))
         .unwrap()
     }
-    fn child(&self, name: &CStr) -> io::Result<File> {
+    fn child(&self, name: &CStr, access: libc::c_int) -> io::Result<File> {
         // SAFETY: live directory descriptor and checked single-component name.
         let fd = unsafe {
             libc::openat(
                 self.fd(),
                 name.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+                access | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
             )
         };
         result(fd)?;
@@ -207,12 +203,17 @@ impl Parent {
             .collect()
     }
     pub fn inspect(&self, runtime: Runtime<'_>) -> io::Result<Option<Instance>> {
-        let dir = match self.child(&runtime.name()?) {
+        let dir = match self.child(&runtime.name()?, libc::O_PATH) {
             Ok(dir) => dir,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
         let instance = identity(&dir, self.mount)?;
+        // Canonical UID paths are reserved to Sessiond, including existing
+        // directory mounts and unmounted, possibly nonempty directories.
+        if matches!(runtime, Runtime::User(_)) {
+            return Ok(Some(instance));
+        }
         if instance.mounted {
             let info = fs::read_to_string("/proc/self/mountinfo")?;
             if !owned_mount(
@@ -225,20 +226,6 @@ impl Parent {
             }
         } else if dir.metadata()?.uid() != 0 || dir.metadata()?.mode() & 0o7777 != 0o700 {
             return Err(foreign());
-        } else if matches!(runtime, Runtime::User(_)) {
-            let mut mark = 0u8;
-            // SAFETY: open descriptor, valid name and one-byte output buffer.
-            let size = unsafe {
-                libc::fgetxattr(
-                    dir.as_raw_fd(),
-                    SHARED_MARK.as_ptr(),
-                    (&mut mark as *mut u8).cast(),
-                    1,
-                )
-            };
-            if size != 1 || mark != 1 {
-                return Err(foreign());
-            }
         }
         Ok(Some(instance))
     }
@@ -249,7 +236,7 @@ impl Parent {
         if !instance.mounted {
             return Ok(false);
         }
-        let dir = self.child(&runtime.name()?)?;
+        let dir = self.child(&runtime.name()?, libc::O_PATH)?;
         let mode = dir.metadata()?;
         if identity(&dir, self.mount)? != instance
             || mode.uid() != uid
@@ -262,10 +249,20 @@ impl Parent {
     }
     pub fn create(&self, runtime: Runtime<'_>, uid: u32, gid: u32) -> io::Result<Instance> {
         let name = runtime.name()?;
-        let source = runtime.source()?;
-        let path = self.path(&name);
         // Never adopt an existing login allocation, even if empty.
         result(unsafe { libc::mkdirat(self.fd(), name.as_ptr(), 0o700) })?;
+        self.mount(runtime, uid, gid, true)
+    }
+    fn mount(
+        &self,
+        runtime: Runtime<'_>,
+        uid: u32,
+        gid: u32,
+        created: bool,
+    ) -> io::Result<Instance> {
+        let name = runtime.name()?;
+        let source = runtime.source()?;
+        let path = self.path(&name);
         let (bytes, inodes) = match runtime {
             Runtime::Login(_) => (LOGIN_BYTES, LOGIN_INODES),
             Runtime::User(_) => (SHARED_BYTES, SHARED_INODES),
@@ -275,18 +272,9 @@ impl Parent {
         ))
         .unwrap();
         let mount = (|| {
-            let dir = self.child(&name)?;
-            dir.set_permissions(fs::Permissions::from_mode(0o700))?;
-            if matches!(runtime, Runtime::User(_)) {
-                result(unsafe {
-                    libc::fsetxattr(
-                        dir.as_raw_fd(),
-                        SHARED_MARK.as_ptr(),
-                        [1u8].as_ptr().cast(),
-                        1,
-                        libc::XATTR_CREATE,
-                    )
-                })?;
+            if created {
+                self.child(&name, libc::O_RDONLY)?
+                    .set_permissions(fs::Permissions::from_mode(0o700))?;
             }
             // SAFETY: arguments are NUL terminated; mountpoint is under the pinned trusted parent.
             result(unsafe {
@@ -300,7 +288,9 @@ impl Parent {
             })
         })();
         if let Err(error) = mount {
-            let _ = self.rmdir(&name);
+            if created {
+                let _ = self.rmdir(&name);
+            }
             return Err(error);
         }
         let checked = self
@@ -309,24 +299,21 @@ impl Parent {
         if checked.is_err() {
             // This instance was mounted by the successful syscall above while
             // the trusted parent was locked. Leave it for recovery on failure.
-            let _ = result(unsafe { libc::umount2(path.as_ptr(), libc::UMOUNT_NOFOLLOW) })
-                .and_then(|_| self.rmdir(&name));
+            if result(unsafe { libc::umount2(path.as_ptr(), libc::UMOUNT_NOFOLLOW) }).is_ok()
+                && created
+            {
+                let _ = self.rmdir(&name);
+            }
         }
         checked
     }
     pub fn ensure_user(&self, uid: u32, gid: u32) -> io::Result<()> {
         let runtime = Runtime::User(uid);
-        if self.available(runtime, uid, gid)? {
-            return Ok(());
+        match self.inspect(runtime)? {
+            Some(instance) if instance.is_mounted() => Ok(()),
+            Some(_) => self.mount(runtime, uid, gid, false).map(|_| ()),
+            None => self.create(runtime, uid, gid).map(|_| ()),
         }
-        if let Some(instance) = self.inspect(runtime)? {
-            self.remove(runtime, instance)?;
-        }
-        self.create(runtime, uid, gid)?;
-        if !self.available(runtime, uid, gid)? {
-            return Err(foreign());
-        }
-        Ok(())
     }
     fn rmdir(&self, name: &CStr) -> io::Result<()> {
         result(unsafe { libc::unlinkat(self.fd(), name.as_ptr(), libc::AT_REMOVEDIR) })

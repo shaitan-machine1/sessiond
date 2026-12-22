@@ -122,6 +122,21 @@ scope_timeout="300ms"
         assert (result.returncode == 0) == ok, result
         return result
 
+    def cleanup_shared(error=None):
+        result = sp.run([str(work / 'target/debug/sessionctl'), 'cleanup-user-runtime', uid],
+                        capture_output=True, text=True, timeout=10)
+        assert (result.returncode == 0) == (error is None), result
+        if error is not None:
+            assert error in result.stderr, result
+
+    def mount_id(path):
+        fd = os.open(path, os.O_PATH | os.O_DIRECTORY)
+        try:
+            return next(row for row in Path(f'/proc/self/fdinfo/{fd}').read_text().splitlines()
+                        if row.startswith('mnt_id:'))
+        finally:
+            os.close(fd)
+
     def start_daemon():
         read_fd, write_fd = os.pipe()
         try:
@@ -172,16 +187,6 @@ scope_timeout="300ms"
         wait_for(bus.is_socket, 'private bus socket')
         assert broker.poll() is None
         daemon = start_daemon()
-        # Shared runtime already belongs to somebody else. Never chown,
-        # overmount or delete it, and do not fail the local PAM open.
-        shared.mkdir(parents=True)
-        (shared / 'foreign').write_text('foreign')
-        foreign, _, _ = open_login(False)
-        close_login(foreign)
-        assert (shared / 'foreign').read_text() == 'foreign'
-        (shared / 'foreign').unlink()
-        shared.rmdir()
-
         daemon.send_signal(signal.SIGSTOP)
         try:
             timed, _, _ = open_login(False)
@@ -189,13 +194,29 @@ scope_timeout="300ms"
         finally:
             daemon.send_signal(signal.SIGCONT)
 
-        first, first_sid, first_runtime = open_login(True)
+        # Reserve a pre-existing bind mount with different permissions while
+        # there is a ready login but no daemon to race setup or claim it.
+        daemon.terminate()
+        assert daemon.wait(timeout=5) == 0
+        first, first_sid, first_runtime = open_login(False)
+        shared.mkdir(parents=True)
+        backing = RUN / 'shared-backing'
+        backing.mkdir(mode=0o750)
+        os.chown(backing, int(uid), int(gid))
+        call('mount', '--bind', str(backing), str(shared))
+        original_mount = mount_id(shared)
+        daemon = start_daemon()
         manager = shared / 'manager-instance'
-        wait_for(manager.exists, 'private manager readiness')
+        wait_for(lambda: manager.exists() and manager.read_text().endswith('\n'), 'private manager readiness')
         original = manager.read_text()
+        cleanup_shared('ready login')
         second, second_sid, second_runtime = open_login(True)
         assert manager.read_text() == original and first_runtime != second_runtime
-        assert shared.is_mount()
+        assert mount_id(shared) == original_mount and shared.stat().st_mode & 0o777 == 0o750
+        os.kill(int(original.split()[0]), signal.SIGKILL)
+        wait_for(lambda: len(manager.read_text().splitlines()) == 2, 'stale manager replacement')
+        original = manager.read_text()
+        assert mount_id(shared) == original_mount
         # A real, external reference prevents ordinary unmount. Verify normal
         # close removes the scope nevertheless and only manual recovery retries.
         fd = os.open(first_runtime, os.O_RDONLY | os.O_DIRECTORY)
@@ -218,9 +239,43 @@ scope_timeout="300ms"
         daemon = start_daemon()
         time.sleep(1.2)
         assert (scopes / second_sid).exists() and manager.read_text() == original
+        assert mount_id(shared) == original_mount
         reconcile()
         assert not (scopes / second_sid).exists() and not second_runtime.exists()
         wait_for(lambda: not shared.exists(), 'shared runtime teardown after manager drain')
+        assert (backing / manager.name).read_text() == original
+
+        # Retry with a real busy reference after the daemon has drained the
+        # manager, once explicitly and once solely via daemon reconciliation.
+        for manual in [True, False]:
+            host, _, _ = open_login(True)
+            wait_for(lambda: manager.exists() and manager.read_text().endswith('\n'), 'busy fixture manager')
+            fd = os.open(shared, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                close_login(host)
+                wait_for(lambda: not (root / 'manager').exists(), 'manager drain before unmount')
+                assert shared.is_mount()
+                if manual:
+                    cleanup_shared('Device or resource busy')
+            finally:
+                os.close(fd)
+            if manual:
+                cleanup_shared()
+            wait_for(lambda: not shared.exists(), 'retry after release of busy shared mount')
+
+        # Overmount an unmarked directory without disturbing its contents.
+        shared.mkdir()
+        sentinel = shared / 'underlying-file'
+        sentinel.write_text('preserve me')
+        host, _, _ = open_login(True)
+        assert shared.is_mount() and not sentinel.exists()
+        close_login(host)
+        wait_for(lambda: not shared.is_mount(), 'shared unmount before rmdir')
+        cleanup_shared('Directory not empty')
+        assert sentinel.read_text() == 'preserve me'
+        sentinel.unlink()
+        cleanup_shared()
+        assert not shared.exists()
 
         # An empty recognized orphan mountpoint is removable; an unexpected
         # mount under the reserved parent must not be detached by recovery.
@@ -248,6 +303,7 @@ scope_timeout="300ms"
         instance = manager.read_text()
         close_login(linger_host)
         assert not linger_runtime.exists()
+        cleanup_shared('linger is enabled')
         daemon.terminate()
         assert daemon.wait(timeout=5) == 0
         daemon = start_daemon()

@@ -420,32 +420,18 @@ fn reconcile_at(cgroups: &Path, runtimes: &Path) -> Result<RecoveryReport> {
         if attempted.contains(&sid) || crate::validate_session_id(&sid).is_err() {
             continue;
         }
-        let result = (|| -> Result<bool> {
-            // Pin the namespace entry by holding the parent lock from the
-            // first inspection through the complete SID lookup and removal.
-            let parent = Parent::lock(runtimes, false)
-                .map_err(|e| backend("open login runtime parent", e))?;
-            let entry = Runtime::Login(&sid);
-            let Some(instance) = parent
-                .inspect(entry)
-                .map_err(|e| backend("inspect login runtime", e))?
-            else {
-                return Ok(false);
-            };
+        let result = remove_orphan(runtimes, &sid, || {
             if let Some(domain) = open_domain(cgroups)? {
                 for uid in inventory::user_roots(&domain)? {
                     let scope =
                         well_known::sessiond_user_session(uid, &sid).expect("validated SID");
                     if domain.scope_identity(&scope)?.is_some() {
-                        return Ok(false);
+                        return Ok(true);
                     }
                 }
             }
-            parent
-                .remove(entry, instance)
-                .map_err(|e| backend("remove orphan login runtime", e))?;
-            Ok(true)
-        })();
+            Ok(false)
+        });
         match result {
             Ok(true) => report.orphans_removed += 1,
             Ok(false) => (),
@@ -455,9 +441,55 @@ fn reconcile_at(cgroups: &Path, runtimes: &Path) -> Result<RecoveryReport> {
     Ok(report)
 }
 
+// Hold the parent lock across inspection, complete lookup and removal. An
+// error in the lookup is not evidence that removal is safe.
+fn remove_orphan(
+    runtimes: &Path,
+    sid: &str,
+    scope_exists: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    let parent =
+        Parent::lock(runtimes, false).map_err(|e| backend("open login runtime parent", e))?;
+    let entry = Runtime::Login(sid);
+    let Some(instance) = parent
+        .inspect(entry)
+        .map_err(|e| backend("inspect login runtime", e))?
+    else {
+        return Ok(false);
+    };
+    remove_after_scope_lookup(scope_exists, || parent.remove(entry, instance))
+}
+
+fn remove_after_scope_lookup(
+    scope_exists: impl FnOnce() -> Result<bool>,
+    remove: impl FnOnce() -> io::Result<()>,
+) -> Result<bool> {
+    if scope_exists()? {
+        return Ok(false);
+    }
+    remove().map_err(|e| backend("remove orphan login runtime", e))?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn incomplete_scope_lookup_leaves_candidate() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("a".repeat(32));
+        std::fs::create_dir(&path).unwrap();
+        let error = remove_after_scope_lookup(
+            || Err(fail(ErrorCode::BackendError, "incomplete cross-UID lookup")),
+            || std::fs::remove_dir(&path),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::BackendError);
+        assert!(path.is_dir());
+        assert!(remove_after_scope_lookup(|| Ok(false), || std::fs::remove_dir(&path)).unwrap());
+        assert!(!path.exists());
+    }
+
     #[test]
     fn missing_master_grace_is_based_on_mtime() {
         let mtime = Timestamp {

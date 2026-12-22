@@ -247,22 +247,44 @@ impl SessionCore {
             };
             return Ok(!self.manager_ready(&domain, uid, runtime)?);
         }
+        match self.cleanup_idle_user(uid, domain) {
+            Err(Error::Public(error)) if error.code == ErrorCode::Busy => Ok(false),
+            result => result.map(|()| false),
+        }
+    }
+    pub(crate) fn cleanup_user_runtime(&self, uid: u32) -> Result<()> {
+        if uid == u32::MAX {
+            return Err(failure(ErrorCode::InvalidArgument, "invalid UID"));
+        }
+        self.cleanup_idle_user(uid, self.domain()?)
+    }
+    // Both callers hold the UID resource lane and exclude manager startup.
+    fn cleanup_idle_user(&self, uid: u32, domain: Option<Domain>) -> Result<()> {
+        let idle = || {
+            if self.config.linger || self.has_login(uid)? {
+                return Err(failure(
+                    ErrorCode::Busy,
+                    "UID has a ready login or linger is enabled",
+                ));
+            }
+            Ok(())
+        };
+        idle()?;
         let old = self.shared(uid);
         if let Some(domain) = &domain {
             self.stop_manager(domain, uid)?;
         }
-        if self.has_login(uid)? {
-            return Ok(false);
-        }
+        idle()?;
         if let Some(instance) = old?
             && let Some(parent) = self.parent(false)?
         {
-            if self.has_login(uid)? {
-                return Ok(false);
-            }
-            parent
-                .remove(Runtime::User(uid), instance)
-                .map_err(|e| Error::io("remove shared runtime", e))?;
+            idle()?;
+            parent.remove(Runtime::User(uid), instance).map_err(|e| {
+                failure(
+                    ErrorCode::CleanupFailed,
+                    format!("remove shared runtime for UID {uid}: {e}"),
+                )
+            })?;
         }
         if let Some(domain) = domain {
             for id in [
@@ -277,7 +299,7 @@ impl SessionCore {
                 }
             }
         }
-        Ok(false)
+        Ok(())
     }
     const MANAGER: &'static str = "sessiond.manager";
     const GENERATION: &'static str = "sessiond.manager.runtime";

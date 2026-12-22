@@ -156,6 +156,10 @@ impl Client {
     pub fn ensure_user_resources(&self, uid: u32) -> Result<()> {
         self.rpc("EnsureUserResources", (uid,))
     }
+    /// Ask the daemon to retry shared runtime cleanup for an idle UID (root only).
+    pub fn cleanup_user_runtime(&self, uid: u32) -> Result<()> {
+        self.rpc("CleanupUserRuntime", (uid,))
+    }
     pub fn verify_owner(&self) -> Result<()> {
         self.valid()?;
         self.buffered.set(true);

@@ -39,9 +39,12 @@ available. `min_uid` applies only to manager startup.
 The runtime parent paths are fixed. Sessiond follows administrator-supplied
 parent symlinks and creates absent parents with mode `0755`. Administrators
 must keep both resolved parents safe from unprivileged modification and
-reserve `/run/session` exclusively for Sessiond. Sessiond rejects foreign
-entries at the per-user runtime path. Both runtime mounts have mode `0700`,
-account UID and primary GID, `nodev`, `nosuid` and explicit byte/inode caps
+reserve `/run/session` and canonical `/run/user/<uid>` entries for Sessiond.
+Do not run a competing runtime manager or place unrelated directories or
+mounts at those UID paths. Sessiond reuses mounted UID directories as-is;
+it mounts over an unmounted UID directory even if it contains files. It
+never follows a UID-entry symlink. Newly created runtime mounts have mode
+`0700`, account UID and primary GID, `nodev`, `nosuid` and byte/inode caps
 (64 MiB and 16,384 inodes per login; 256 MiB and 65,536 inodes per user).
 There is no ordinary-directory fallback. PAM, the daemon, login processes and
 recovery must see their corresponding mounts in supported namespaces.
@@ -56,6 +59,13 @@ ten seconds old is removable; malformed records are errors. The command then
 retries recognized runtimes that have no matching scope, including unready
 scopes in its absence check. It never touches per-user resources or X11 locks.
 The daemon never reaps login scopes.
+
+Run `sessionctl cleanup-user-runtime UID` as root to ask the daemon for an
+immediate shared-runtime cleanup attempt. Ready logins and linger prevent
+cleanup. Otherwise the daemon drains the manager, normally unmounts the
+runtime if mounted, and removes the directory with `rmdir`. A busy mount stays
+mounted for a later retry. An unmounted directory containing files is left
+intact and reported as an error. Neither operation recursively deletes files.
 
 See [PAM integration](dist/pam/README.md) and
 [public inventory](docs/public-sessions.md).

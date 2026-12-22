@@ -48,11 +48,13 @@ for _ in $(seq 1 100); do [[ ! -S $work/bus ]] || break; sleep .02; done
 for _ in $(seq 1 100); do busctl --address="$DBUS_SYSTEM_BUS_ADDRESS" list --acquired 2>/dev/null | grep -q org.SGLogin.Sessiond1 && break; sleep .02; done
 "$stage/smoke" "$DBUS_SYSTEM_BUS_ADDRESS"
 call=(busctl --address="$DBUS_SYSTEM_BUS_ADDRESS" call org.SGLogin.Sessiond1 /org/SGLogin/Sessiond1 org.SGLogin.Sessiond1.Manager)
-if runuser -u nobody -- "${call[@]}" EnsureUserResources u 1000 >"$work/nonroot.log" 2>&1; then exit 1; fi
-grep -q root-only "$work/nonroot.log"
+for method in EnsureUserResources CleanupUserRuntime; do
+    if runuser -u nobody -- "${call[@]}" "$method" u 1000 >"$work/nonroot.log" 2>&1; then exit 1; fi
+    grep -q root-only "$work/nonroot.log"
+done
 # Resource-only mutation; old lifecycle operations are not dispatchable.
 xml=$(busctl --address="$DBUS_SYSTEM_BUS_ADDRESS" call org.SGLogin.Sessiond1 /org/SGLogin/Sessiond1 org.freedesktop.DBus.Introspectable Introspect)
-[[ $xml == *EnsureUserResources* && $xml != *CloseSession* && $xml != *EnsureSessionReady* ]]
+[[ $xml == *EnsureUserResources* && $xml == *CleanupUserRuntime* && $xml != *CloseSession* && $xml != *EnsureSessionReady* ]]
 if "${call[@]}" CloseSession s 0123456789abcdef0123456789abcdef >"$work/alias.log" 2>&1; then exit 1; fi
 # Discover a recent PARTIAL session on restart, without inferring readiness,
 # requiring a master or emitting SessionNew. Only fixture directories are used.

@@ -21,7 +21,7 @@ int main(int argc,char **argv) {
     pid_t descendant=fork(); assert(descendant>=0);
     if (!descendant) { close(3); signal(SIGTERM,SIG_IGN); for (;;) pause(); }
     char *path=NULL; assert(asprintf(&path,"%s/manager-instance",getenv("XDG_RUNTIME_DIR"))>0);
-    FILE *file=fopen(path,"w"); assert(file); fprintf(file,"%d %d\n",(int)getpid(),(int)descendant); assert(!fclose(file)); free(path);
+    FILE *file=fopen(path,"a"); assert(file); fprintf(file,"%d %d\n",(int)getpid(),(int)descendant); assert(!fclose(file)); free(path);
     char ready=1; assert(write(3,&ready,1)==1); close(3);
     while (!stop) pause();
     return 0;

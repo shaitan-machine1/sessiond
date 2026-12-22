@@ -209,8 +209,9 @@ impl PamServiceModule for Module {
                 .map_err(|error| error.to_string())?;
             let parent = Path::new(USER_RUNTIME_PARENT);
             if !Parent::read(parent)
-                .and_then(|runtime| runtime.available(Runtime::User(uid), uid, gid))
+                .and_then(|runtime| runtime.inspect(Runtime::User(uid)))
                 .map_err(|e| e.to_string())?
+                .is_some_and(|entry| entry.is_mounted())
             {
                 return Err("shared runtime is not visible in the PAM host mount namespace".into());
             }
